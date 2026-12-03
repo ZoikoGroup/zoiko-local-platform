@@ -289,6 +289,19 @@ def _test_markets_stay_paid_open(db_session):
 
 
 @pytest.fixture(autouse=True)
+def _clear_compliance_rules(db_session):
+    """The dev DB (and sometimes seed/migration state) may contain active
+    ComplianceRule rows (e.g. kyc_individual for launch countries). Many
+    tests assume an opt-in compliance model where no rule exists unless the
+    test creates one, so clear them inside the per-test transaction."""
+    from app.compliance.models import ComplianceRule
+
+    db_session.query(ComplianceRule).delete(synchronize_session=False)
+    db_session.commit()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _deliver_webhooks_synchronously_in_tests(monkeypatch, db_session):
     """dispatch_webhook_event normally delivers on a background thread with
     its own DB connection (webhooks/service.py's _spawn_delivery) so a

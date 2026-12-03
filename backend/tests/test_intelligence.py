@@ -568,10 +568,18 @@ def test_extract_audio_shrinks_a_real_video_to_a_small_audio_file():
     generated synthetic clip (silent audio + a color test pattern), not a
     mock - this is exercising the real subprocess call, not the app's own
     logic around it."""
+    import shutil
     import subprocess
 
     from app.core.config import settings
     from app.intelligence.service import _extract_audio
+
+    # This test shells out to the real ffmpeg binary to synthesise its input,
+    # so it can only run where ffmpeg is actually installed (Docker image /
+    # dev machine). Skip cleanly instead of failing with FileNotFoundError in
+    # environments (CI, bare Windows) that don't provide it.
+    if shutil.which(settings.ffmpeg_path) is None:
+        pytest.skip(f"ffmpeg not available at {settings.ffmpeg_path!r}")
 
     video_bytes = subprocess.run(
         [

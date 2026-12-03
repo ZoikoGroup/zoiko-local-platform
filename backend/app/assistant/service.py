@@ -740,6 +740,12 @@ def _coverage_answer(db: Session) -> AssistantMessageResponse:
 
 def _receptionist_overview(db: Session, session: AssistantSession) -> AssistantMessageResponse:
     claims, sources = _claims_from_rows(_knowledge_rows(db, "RECEPTIONIST_OVERVIEW"))
+    if not claims:
+        # Never answer with an empty string. The seeded rows in
+        # app.assistant.content are the same approved product content the
+        # DB is seeded from; use them so the answer stays accurate (and
+        # sourced) even if the knowledge table isn't seeded/reachable.
+        claims, sources = _receptionist_overview_fallback()
     return _build_response(
         db=db,
         response_type="answer",
@@ -751,6 +757,31 @@ def _receptionist_overview(db: Session, session: AssistantSession) -> AssistantM
         suggestions=[{"label": "Show me an example", "value": "RECEPTIONIST_EXAMPLE", "kind": "intent"}],
         verifiability_status="qualified",
     )
+
+
+def _receptionist_overview_fallback() -> tuple[list[dict], list[dict]]:
+    """Build RECEPTIONIST_OVERVIEW claims/sources from the in-code seed
+    list (app.assistant.content.KNOWLEDGE_SOURCES) - no fabrication, no
+    new facts, just the approved copy the DB would hold."""
+    claims: list[dict] = []
+    sources: list[dict] = []
+    for row in content.KNOWLEDGE_SOURCES:
+        if row.get("intent_id") != "RECEPTIONIST_OVERVIEW":
+            continue
+        slug = row["slug"]
+        claims.append({"text": row["body"], "source_slugs": [slug]})
+        sources.append(
+            {
+                "slug": slug,
+                "title": row["title"],
+                "publisher": row.get("publisher", "Zoiko Local"),
+                "canonical_url": row["canonical_url"],
+                "authority_class": row.get("authority_class", "a3_product_content"),
+                "content_version": content.CONTENT_VERSION,
+                "reviewed_at": None,
+            }
+        )
+    return claims, sources
 
 
 def _receptionist_example(db: Session, session: AssistantSession) -> AssistantMessageResponse:

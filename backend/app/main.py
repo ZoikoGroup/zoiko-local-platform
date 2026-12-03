@@ -67,6 +67,23 @@ from app.webhooks.routes import router as webhooks_router
 configure_logging()
 _startup_logger = logging.getLogger("zoiko.startup")
 
+# First-party browser origins that must always be allowed, regardless of what
+# a deployment's ALLOWED_ORIGINS happens to hold. Both first-party frontends
+# (the marketing site and the platform app) call this API directly from the
+# browser; a stale env var after a deploy silently breaks the public assistant
+# and sign-in with an opaque CORS error. These are stable, non-secret public
+# hostnames - not a wildcard - so listing them here is safe.
+_FIRST_PARTY_ORIGINS = (
+    "https://zoikolocal.com",
+    "https://www.zoikolocal.com",
+    "https://app.zoikolocal.com",
+)
+
+
+def _cors_origins() -> list[str]:
+    configured = parse_allowed_origins(settings.allowed_origins)
+    return configured + [origin for origin in _FIRST_PARTY_ORIGINS if origin not in configured]
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -140,7 +157,7 @@ warn_if_db_connection_budget_is_risky(
 app.add_middleware(ErrorLoggingMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=parse_allowed_origins(settings.allowed_origins),
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
