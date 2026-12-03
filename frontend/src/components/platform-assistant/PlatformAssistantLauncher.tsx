@@ -57,21 +57,14 @@ export default function PlatformAssistantLauncher() {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        aria-label={`Open ${bootstrap.assistant_name}`}
+        aria-label={`Open ${bootstrap.assistant_name} chatbot`}
         aria-haspopup="dialog"
         aria-controls="platform-assistant-panel"
-        title={`Open ${bootstrap.assistant_name}`}
-        className="fixed bottom-5 right-5 z-40 flex min-h-[44px] items-center gap-2 rounded-full bg-slate-900 px-3 py-1.5 text-sm font-medium text-white shadow-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-2"
+        title={`Open ${bootstrap.assistant_name} chatbot`}
+        className="fixed bottom-5 right-5 z-40 flex min-h-[48px] items-center gap-2.5 rounded-full bg-slate-900 px-3 py-2 text-sm font-medium text-white shadow-xl transition-colors hover:bg-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-2"
       >
-        <span className="relative inline-flex">
-          <Image src="/logo-icon.svg" alt="" width={28} height={28} unoptimized className="h-7 w-7 rounded-lg bg-white p-0.5" />
-          <span className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white text-slate-900 shadow">
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M4 5h16v11H9l-5 3V5Z" />
-            </svg>
-          </span>
-        </span>
-        <span>Assistant</span>
+        <Image src="/chatbot-icon.svg" alt="" width={32} height={32} unoptimized className="h-8 w-8" />
+        <span>Chatbot</span>
       </button>
       {open && (
         <PlatformAssistantDrawer

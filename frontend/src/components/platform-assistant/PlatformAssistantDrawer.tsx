@@ -176,7 +176,7 @@ export default function PlatformAssistantDrawer({ bootstrap, module, onClose }: 
       >
         <header className="flex items-start justify-between gap-3 border-b border-slate-200 bg-white p-4">
           <div className="flex items-center gap-3">
-            <Image src="/logo-icon.svg" alt="" width={36} height={36} unoptimized className="h-9 w-9 rounded-xl" />
+            <Image src="/chatbot-icon.svg" alt="" width={36} height={36} unoptimized className="h-9 w-9 rounded-xl" />
             <div>
               <h2 className="text-base font-semibold text-slate-900">{bootstrap.assistant_name}</h2>
               <p className="mt-1 text-xs text-slate-600">{moduleInfo?.title ?? module}</p>
