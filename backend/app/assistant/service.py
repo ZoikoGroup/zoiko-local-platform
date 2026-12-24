@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session
 
 from app.assistant import content
 from app.assistant.models import (
+    AssistantAuthorityClass,
     AssistantDestination,
     AssistantIntent,
     AssistantKnowledgeSource,
@@ -53,8 +54,10 @@ from app.billing.models import (
     BillingPeriod,
     CatalogEntryStatus,
     Plan,
+    PlanEntitlement,
     PriceCatalogEntry,
 )
+from app.billing.service import get_active_price_catalog_entry
 from app.compliance.models import ComplianceRule
 from app.core.ids import new_uuid
 from app.integrations.cache.redis import cache_get, cache_set
@@ -281,12 +284,13 @@ def handle_message(
             suggestions=[
                 {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
                 {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+                {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
             ],
             verifiability_status="none",
         )
 
     elif text and _match_general_faq(text) is not None:
-        response = _general_faq_response(db, _match_general_faq(text), session)
+        response = _general_faq_response(db, _match_general_faq(text), session, text=text)
 
     else:
         intent = _resolve_intent(db, intent_id=intent_id, text=text)
@@ -298,6 +302,11 @@ def handle_message(
             # The discovery flow also accepts a typed selection payload
             # alongside an explicit chip/text trigger (WF-02).
             response = _number_discovery(db, session, selection=selection)
+        elif intent.intent_id == "PLANS_OVERVIEW":
+            # Plans replies are conversational: the handler reads the
+            # typed question to answer about a named plan, differences,
+            # annual billing, user limits or a recommendation.
+            response = _plans_overview(db, session, text=text)
         else:
             response = _INTENT_HANDLERS[intent.intent_id](db, session)
 
@@ -366,11 +375,33 @@ def _resolve_intent(db: Session, *, intent_id: str | None, text: str | None) -> 
         return None
     if text:
         lowered = text.lower()
+        matches: list[AssistantIntent] = []
         for intent in intents:
             for keyword in (intent.keywords or []):
                 if re.search(rf"\b{re.escape(keyword.lower())}\b", lowered):
-                    return intent
+                    matches.append(intent)
+                    break
+        if not matches:
+            return None
+        first = matches[0]
+        # A question that names plans/pricing/comparison/billing may also
+        # mention the word "numbers" or "users" ("Which plan is best for 25
+        # users and 12 local numbers?"). Plan intent should win over those
+        # broad discovery words, while porting/emergency/privacy keep their
+        # earlier precedence.
+        if first.intent_id != "PLANS_OVERVIEW" and first.sort_order >= 10:
+            plans = next((i for i in matches if i.intent_id == "PLANS_OVERVIEW"), None)
+            if plans is not None and _PLAN_PRIORITY_CUE.search(lowered):
+                return plans
+        return first
     return None
+
+
+_PLAN_PRIORITY_CUE = re.compile(
+    r"\b(plans?|pricing|prices?|tiers?|subscription|billing|compare|comparison|"
+    r"differences?|versus|vs\.?|annual|annually|yearly|recommend\w*|"
+    r"recommendation|growth|cheapest|per month|monthly fee)\b"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +409,7 @@ def _resolve_intent(db: Session, *, intent_id: str | None, text: str | None) -> 
 # ---------------------------------------------------------------------------
 
 def _knowledge_rows(db: Session, intent_id: str) -> list[AssistantKnowledgeSource]:
-    return (
+    rows = (
         db.query(AssistantKnowledgeSource)
         .filter(
             AssistantKnowledgeSource.intent_id == intent_id,
@@ -386,7 +417,28 @@ def _knowledge_rows(db: Session, intent_id: str) -> list[AssistantKnowledgeSourc
         )
         .order_by(AssistantKnowledgeSource.created_at)
         .all()
-)
+    )
+    if rows:
+        return rows
+
+    # Approved in-code seeds are the same content inserted by the migration.
+    # If a deployment has not seeded the table, answer from those sources
+    # instead of returning an empty chatbot bubble.
+    return [
+        AssistantKnowledgeSource(
+            slug=row["slug"],
+            title=row["title"],
+            publisher=row.get("publisher", "Zoiko Local"),
+            canonical_url=row["canonical_url"],
+            authority_class=AssistantAuthorityClass(row["authority_class"]),
+            intent_id=intent_id,
+            body=row["body"],
+            content_version=content.CONTENT_VERSION,
+            is_active=True,
+        )
+        for row in content.KNOWLEDGE_SOURCES
+        if row.get("intent_id") == intent_id
+    ]
 
 
 def _claims_from_rows(rows: list[AssistantKnowledgeSource]) -> tuple[list[dict], list[dict]]:
@@ -409,10 +461,14 @@ def _claims_from_rows(rows: list[AssistantKnowledgeSource]) -> tuple[list[dict],
     return claims, sources
 
 
-def _general_faq_response(db: Session, entry: dict, session: AssistantSession) -> AssistantMessageResponse:
+def _general_faq_response(
+    db: Session, entry: dict, session: AssistantSession, *, text: str | None = None
+) -> AssistantMessageResponse:
     handler = entry.get("handler")
     if handler == "coverage":
         return _coverage_answer(db)
+    if handler == "PLANS_OVERVIEW":
+        return _plans_overview(db, session, text=text)
     if handler in _INTENT_HANDLERS:
         return _INTENT_HANDLERS[handler](db, session)
 
@@ -470,12 +526,24 @@ def _build_response(
                 resolved_actions.append(
                     {"destination_key": row.destination_key, "label": row.label, "url": row.url, "style": style}
                 )
+
+    response_claims = claims or []
+    response_text = (text or "").strip()
+    if not response_text:
+        response_text = " ".join(
+            claim["text"].strip()
+            for claim in response_claims
+            if isinstance(claim.get("text"), str) and claim["text"].strip()
+        ).strip()
+    if not response_text:
+        response_text = "I can't verify that from approved Zoiko Local sources yet. Please try a suggested topic or contact support."
+
     return AssistantMessageResponse(
         message_id=new_uuid(),
         response_type=response_type,
         intent_id=intent_id,
-        text=text,
-        claims=claims or [],
+        text=response_text,
+        claims=response_claims,
         sources=sources or [],
         actions=resolved_actions,
         suggestions=suggestions or [],
@@ -667,6 +735,7 @@ def _number_discovery(db: Session, session: AssistantSession, *, selection: dict
         suggestions=[
             {"label": "Explore another country", "value": "NUMBER_DISCOVERY", "kind": "intent"},
             {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
         ],
         verifiability_status="qualified",
     )
@@ -733,7 +802,11 @@ def _coverage_answer(db: Session) -> AssistantMessageResponse:
         claims=claims,
         sources=sources,
         actions=[("GLOBAL_COVERAGE", "primary"), ("GET_LOCAL_NUMBER", "secondary")],
-        suggestions=_country_suggestions(db),
+        suggestions=_country_suggestions(db)
+        + [
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+        ],
         verifiability_status="qualified" if sources else "none",
     )
 
@@ -754,7 +827,11 @@ def _receptionist_overview(db: Session, session: AssistantSession) -> AssistantM
         claims=claims,
         sources=sources,
         actions=[("AI_RECEPTIONIST", "primary")],
-        suggestions=[{"label": "Show me an example", "value": "RECEPTIONIST_EXAMPLE", "kind": "intent"}],
+        suggestions=[
+            {"label": "Show me an example", "value": "RECEPTIONIST_EXAMPLE", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
@@ -794,7 +871,11 @@ def _receptionist_example(db: Session, session: AssistantSession) -> AssistantMe
         claims=claims,
         sources=sources,
         actions=[("AI_RECEPTIONIST", "primary")],
-        suggestions=[{"label": "How the receptionist works", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"}],
+        suggestions=[
+            {"label": "How the receptionist works", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
@@ -810,62 +891,110 @@ def _calling_overview(db: Session, session: AssistantSession) -> AssistantMessag
         claims=claims,
         sources=sources,
         actions=[("CLOUD_CALLING", "primary"), ("START_FREE", "secondary")],
+        suggestions=[
+            {"label": "Get a local number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
 
-def _plans_overview(db: Session, session: AssistantSession) -> AssistantMessageResponse:
-    """WF-06: plan names and monthly prices come ONLY from the approved,
-    ACTIVE, non-placeholder price catalog (joined to Plan for the
-    included entitlements) - never invented, never totaled. Number
-    rental, usage and taxes are named as separate line items that only
-    checkout computes. With no visible ACTIVE rows the answer degrades
-    to a pointer to the pricing page instead of fabricating anything."""
-    rows = (
-        db.query(PriceCatalogEntry, Plan)
-        .join(Plan, Plan.plan_code == PriceCatalogEntry.plan_code)
-        .filter(
-            PriceCatalogEntry.status == CatalogEntryStatus.ACTIVE,
-            PriceCatalogEntry.billing_period == BillingPeriod.MONTHLY,
-            PriceCatalogEntry.market == "GLOBAL",
-            PriceCatalogEntry.is_placeholder.is_(False),
-        )
-        .order_by(Plan.sort_order)
-        .all()
-    )
-    knowledge_claims, sources = _claims_from_rows(_knowledge_rows(db, "PLANS_OVERVIEW"))
+_PLAN_BEST_FOR = {
+    "free_trial": "Trying Zoiko Local before choosing a paid plan.",
+    "starter": "Solo professionals, new businesses and small teams.",
+    "business": "Growing teams that need reliable customer communication.",
+    "pro": "Higher-volume teams that need more scale and AI minutes.",
+    "scale": "Multi-location and high-volume operations across markets.",
+    "enterprise": "Custom requirements for regulated, multi-country or procurement-led teams.",
+}
 
-    if not rows:
-        return _build_response(
-            db=db,
-            response_type="answer",
-            intent_id="PLANS_OVERVIEW",
-            text=(
-                "I can't see approved plan prices right now, so I won't guess. Current "
-                "plans and pricing are listed on the Pricing page, and the sales team "
-                "can quote anything custom."
-            ),
-            claims=knowledge_claims,
-            sources=sources,
-            actions=[("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
-            verifiability_status="qualified",
-        )
+_SUPPORT_LABELS = {
+    "standard": "Standard support included.",
+    "priority": "Priority support included.",
+    "priority_onboarding": "Priority support with onboarding included.",
+    "contracted": "Contracted support included.",
+}
 
-    pricing_slug = "pricing-product-page"
-    lines: list[dict] = []
-    for entry, plan in rows:
-        price = f"{entry.amount_minor_units / 100:.2f}"
-        currency = entry.currency_code
-        lines.append({
-            "text": (
-                f"{plan.name}: {currency} {price}/month, including up to {plan.max_numbers} "
-                f"numbers, {plan.max_team_seats} team seats, and {plan.monthly_voice_minutes} "
-                "voice minutes."
-            ),
-            "source_slugs": [pricing_slug],
-        })
+_FEATURE_LABELS = [
+    ("voice.pstn.allowed", "PSTN calling"),
+    ("voice.app_to_app", "app-to-app calling"),
+    ("voicemail.enabled", "voicemail"),
+    ("voicemail.summary", "voicemail summaries"),
+    ("messaging.enabled", "messaging"),
+    ("messaging.shared_team", "shared team messaging"),
+    ("team.enabled", "team accounts"),
+    ("team.roles.standard", "standard team roles"),
+    ("number.assignment.team", "team number assignment"),
+    ("routing.forwarding", "call forwarding"),
+    ("routing.transfer", "call transfer"),
+    ("routing.business_hours", "business-hours routing"),
+    ("routing.shared", "shared team routing"),
+    ("routing.advanced", "advanced call routing"),
+    ("routing.multi_market", "multi-market routing"),
+    ("reporting.business", "business reporting"),
+    ("reporting.advanced", "advanced reporting"),
+    ("analytics.cross_market", "cross-market analytics"),
+    (
+        "number.additional.purchase_eligible",
+        "additional local numbers available to purchase",
+    ),
+]
 
-    addon = (
+_BENEFIT_LABELS = [
+    ("recording.policy_enabled", "recording policy controls"),
+    ("transcription.policy_enabled", "transcription policy controls"),
+    ("admin.advanced_roles", "advanced admin roles"),
+    ("admin.multi_market", "multi-market administration"),
+]
+
+_SCOPE_BENEFIT_LABELS = [
+    ("developer.api.scope", "API access"),
+    ("developer.webhooks.scope", "webhooks"),
+]
+
+_TIER_BENEFIT_LABELS = [
+    ("audit.customer_visible.tier", "audit visibility"),
+    ("compliance.workspace_controls.tier", "workspace compliance controls"),
+    ("usage.visibility.tier", "usage visibility"),
+]
+
+_PLAN_FOLLOWUP_QUESTION = (
+    "Would you like me to explain the features of a particular plan or help "
+    "you choose the right plan for your business?"
+)
+
+_PLAN_SUGGESTIONS = [
+    {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+    {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+    {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+]
+
+
+def _plan_suggestions() -> list[dict]:
+    return [dict(item) for item in _PLAN_SUGGESTIONS]
+
+
+def _published_price(
+    db: Session, plan_code: str, period: BillingPeriod
+) -> PriceCatalogEntry | None:
+    """Current published price for a plan. Uses the same catalog reader as
+    the public Pricing page (ACTIVE first, then the latest catalog row) and
+    never returns a placeholder or non-positive amount."""
+    entry = get_active_price_catalog_entry(db, plan_code, billing_period=period)
+    if entry is None or entry.is_placeholder or entry.amount_minor_units <= 0:
+        return None
+    return entry
+
+
+def _format_price(entry: PriceCatalogEntry, period: BillingPeriod) -> str:
+    suffix = "/year" if period == BillingPeriod.ANNUAL else "/month"
+    whole, cents = divmod(entry.amount_minor_units, 100)
+    return f"{entry.currency_code} {whole:,}.{cents:02d}{suffix}"
+
+
+def _active_addon_rate(db: Session) -> AIReceptionistAddonRate | None:
+    return (
         db.query(AIReceptionistAddonRate)
         .filter(
             AIReceptionistAddonRate.status == CatalogEntryStatus.ACTIVE,
@@ -874,39 +1003,905 @@ def _plans_overview(db: Session, session: AssistantSession) -> AssistantMessageR
         .order_by(AIReceptionistAddonRate.created_at.desc())
         .first()
     )
+
+
+def _plan_entitlements(db: Session, plan_codes: list[str]) -> dict[str, dict]:
+    by_plan: dict[str, dict] = {code: {} for code in plan_codes}
+    if not plan_codes:
+        return by_plan
+    rows = (
+        db.query(PlanEntitlement)
+        .filter(PlanEntitlement.plan_code.in_(plan_codes))
+        .all()
+    )
+    for row in rows:
+        value_type = getattr(row.value_type, "value", row.value_type)
+        if value_type == "boolean":
+            value = row.bool_value
+        elif value_type == "integer":
+            value = row.int_value
+        else:
+            value = row.string_value
+        by_plan.setdefault(row.plan_code, {})[row.key] = value
+    return by_plan
+
+
+def _plan_features(entitlements: dict) -> list[str]:
+    return [
+        label
+        for key, label in _FEATURE_LABELS
+        if entitlements.get(key) is True
+    ]
+
+
+def _plan_benefits(entitlements: dict) -> list[str]:
+    benefits = [
+        label
+        for key, label in _BENEFIT_LABELS
+        if entitlements.get(key) is True
+    ]
+    for key, label in _SCOPE_BENEFIT_LABELS:
+        value = entitlements.get(key)
+        if value and str(value).lower() != "none":
+            benefits.append(f"{label} ({value})")
+    for key, label in _TIER_BENEFIT_LABELS:
+        value = entitlements.get(key)
+        if value:
+            benefits.append(f"{label} ({str(value).replace('_', ' ')})")
+    return benefits
+
+
+def _support_label(entitlements: dict, plan: Plan) -> str:
+    tier = entitlements.get("support.tier")
+    if tier:
+        key = str(tier).lower()
+        return _SUPPORT_LABELS.get(key, f"{key.replace('_', ' ').title()} support included.")
+    if plan.plan_code == "enterprise":
+        return (
+            "Not listed in the plan entitlement catalog; custom support terms "
+            "are confirmed with sales."
+        )
+    if plan.plan_code == "free_trial":
+        return (
+            "Not listed in the plan entitlement catalog; confirm trial support "
+            "terms at checkout."
+        )
+    return (
+        "Not listed in the plan entitlement catalog; confirm support availability "
+        "at checkout."
+    )
+
+
+def _is_custom_quote(snap: dict) -> bool:
+    plan = snap["plan"]
+    return plan.plan_code == "enterprise" or "enterprise" in plan.name.lower()
+
+
+def _is_free_trial(snap: dict) -> bool:
+    plan = snap["plan"]
+    return plan.plan_code == "free_trial" or "free trial" in plan.name.lower()
+
+
+def _plan_monthly_display(snap: dict) -> str:
+    if snap["monthly"] is not None:
+        return _format_price(snap["monthly"], BillingPeriod.MONTHLY)
+    if _is_free_trial(snap):
+        days = int(snap["plan"].trial_days or 0)
+        return (
+            f"Free for {days} days"
+            if days
+            else "Free trial (duration not listed)"
+        )
+    if _is_custom_quote(snap):
+        return "Custom quote"
+    return "monthly price not listed - confirm at checkout"
+
+
+def _plan_annual_display(snap: dict) -> str:
+    if snap["annual"] is not None:
+        return _format_price(snap["annual"], BillingPeriod.ANNUAL)
+    if _is_free_trial(snap):
+        return "Not applicable during the free trial"
+    if _is_custom_quote(snap):
+        return "Custom quote"
+    return "Not listed in the catalog right now; confirm at checkout"
+
+
+def _addon_description(addon: AIReceptionistAddonRate) -> str:
+    whole, cents = divmod(addon.monthly_price_minor_units, 100)
+    over_whole, over_cents = divmod(addon.overage_rate_minor_units_per_minute, 100)
+    return (
+        f"add-on available at {addon.currency_code} {whole:,}.{cents:02d}/workspace/month "
+        f"(includes {addon.included_minutes:,} minutes; "
+        f"{addon.currency_code} {over_whole:,}.{over_cents:02d} per extra minute)"
+    )
+
+
+def _ai_receptionist_line(plan: Plan, addon: AIReceptionistAddonRate | None) -> str:
+    if plan.plan_code == "enterprise":
+        return "Custom options - confirm with sales."
+    if plan.included_ai_receptionist_minutes:
+        return (
+            f"{plan.included_ai_receptionist_minutes:,} AI Receptionist minutes "
+            "included per month."
+        )
+    if plan.plan_code == "free_trial":
+        return "Not included in the listed trial limits."
     if addon is not None:
-        lines.append({
-            "text": (
-                f"AI Receptionist add-on: {addon.currency_code} "
-                f"{addon.monthly_price_minor_units / 100:.2f} per workspace/month "
-                f"(includes {addon.included_minutes} minutes; "
-                f"{addon.overage_rate_minor_units_per_minute / 100:.2f} per extra minute)."
-            ),
-            "source_slugs": [pricing_slug],
+        return f"Not included; {_addon_description(addon)}."
+    return (
+        "Not included; add-on pricing is not listed in the catalog right now - "
+        "confirm at checkout."
+    )
+
+
+def _plan_feature_text(snap: dict) -> str:
+    plan = snap["plan"]
+    parts = [
+        f"{plan.monthly_voice_minutes:,} voice minutes/month",
+        f"{plan.monthly_video_minutes:,} video minutes/month",
+        f"{plan.monthly_ai_summaries:,} AI summaries/month",
+    ]
+    parts.extend(snap["features"])
+    return "; ".join(parts)
+
+
+def _plan_entry_lines(snap: dict, addon: AIReceptionistAddonRate | None, index: int | None = None) -> list[str]:
+    plan = snap["plan"]
+    prefix = f"{index}. " if index is not None else ""
+    custom = _is_custom_quote(snap)
+    seats_unit = "team seat" if plan.max_team_seats == 1 else "team seats"
+    numbers_unit = "local number" if plan.max_numbers == 1 else "local numbers"
+    participants_unit = "participant" if plan.max_video_participants == 1 else "participants"
+
+    if custom:
+        users_line = (
+            f"Listed as up to {plan.max_team_seats:,} team seats in the plan catalog; "
+            "final limits are custom."
+        )
+        channels_line = (
+            f"Listed as up to {plan.max_numbers:,} {numbers_unit} and up to "
+            f"{plan.max_video_participants:,} {participants_unit} per video room; "
+            "final limits are custom."
+        )
+        feature_tail = (
+            "; no standard feature entitlements are listed - confirm full custom "
+            "terms with sales."
+        )
+    else:
+        users_line = f"Up to {plan.max_team_seats:,} {seats_unit}."
+        channels_line = (
+            f"Up to {plan.max_numbers:,} {numbers_unit}; up to "
+            f"{plan.max_video_participants:,} {participants_unit} per video room."
+        )
+        feature_tail = "."
+
+    lines = [
+        f"{prefix}**{plan.name} ({_plan_monthly_display(snap)})**",
+        f"   - Monthly price: {_plan_monthly_display(snap)}.",
+        f"   - Annual price: {_plan_annual_display(snap)}.",
+        f"   - Users: {users_line}",
+        f"   - Profiles/channels: {channels_line}",
+        f"   - Features: {_plan_feature_text(snap)}{feature_tail}",
+        f"   - AI Receptionist: {_ai_receptionist_line(plan, addon)}",
+    ]
+    if snap["benefits"]:
+        lines.append(f"   - Additional benefits: {'; '.join(snap['benefits'])}.")
+    elif custom:
+        lines.append(
+            "   - Additional benefits: Not listed as standard entitlements; custom "
+            "terms are confirmed with sales."
+        )
+    lines.append(f"   - Support: {snap['support']}")
+    lines.append(
+        f"   - Best for: {_PLAN_BEST_FOR.get(plan.plan_code, 'Confirm with sales whether this plan fits your requirements.')}"
+    )
+    return lines
+
+
+def _plan_entry_text(snap: dict, addon: AIReceptionistAddonRate | None, index: int | None = None) -> str:
+    return "\n".join(_plan_entry_lines(snap, addon, index=index))
+
+
+def _plan_claim(snap: dict) -> str:
+    plan = snap["plan"]
+    monthly = (
+        _format_price(snap["monthly"], BillingPeriod.MONTHLY)
+        if snap["monthly"] is not None
+        else _plan_monthly_display(snap)
+    )
+    annual = _plan_annual_display(snap)
+    return (
+        f"{plan.name} ({_plan_monthly_display(snap)}): monthly {monthly}; annual "
+        f"{annual}; up to {plan.max_team_seats:,} team seats; up to "
+        f"{plan.max_numbers:,} local numbers; up to {plan.max_video_participants:,} "
+        f"participants per video room; {plan.monthly_voice_minutes:,} voice "
+        f"minutes/month; {plan.monthly_video_minutes:,} video minutes/month; "
+        f"{plan.monthly_ai_summaries:,} AI summaries/month; "
+        f"{plan.included_ai_receptionist_minutes:,} AI Receptionist minutes "
+        f"included/month; support: {snap['support']}"
+    )
+
+
+def _claims_for_snapshots(snaps: list[dict]) -> list[dict]:
+    return [
+        {"text": _plan_claim(snap), "source_slugs": ["pricing-product-page"]}
+        for snap in snaps
+    ]
+
+
+def _free_trial_summary(snap: dict) -> str:
+    plan = snap["plan"]
+    days = int(plan.trial_days or 0)
+    duration = f" free for {days} days" if days else ""
+    seats_unit = "team seat" if plan.max_team_seats == 1 else "team seats"
+    numbers_unit = "local number" if plan.max_numbers == 1 else "local numbers"
+    participants_unit = "participant" if plan.max_video_participants == 1 else "participants"
+    return (
+        f"Free Trial: The catalog lists a Free Trial plan{duration} with up to "
+        f"{plan.max_team_seats:,} {seats_unit}, up to {plan.max_numbers:,} "
+        f"{numbers_unit}, {plan.monthly_voice_minutes:,} voice minutes/month, "
+        f"{plan.monthly_video_minutes:,} video minutes/month, "
+        f"{plan.monthly_ai_summaries:,} AI summaries/month and up to "
+        f"{plan.max_video_participants:,} {participants_unit} per video room. "
+        "Free Trial availability and final terms are confirmed at checkout."
+    )
+
+
+def _free_trial_entry_lines(snap: dict, addon: AIReceptionistAddonRate | None) -> list[str]:
+    return [
+        "The current plan catalog also lists a Free Trial option, separate from the paid plans:",
+        "",
+        *_plan_entry_lines(snap, addon),
+    ]
+
+
+def _catalog_snapshot(
+    db: Session,
+) -> tuple[list[dict], dict | None, AIReceptionistAddonRate | None, list[PriceCatalogEntry]]:
+    plans = db.query(Plan).order_by(Plan.sort_order, Plan.name).all()
+    entitlements = _plan_entitlements(db, [plan.plan_code for plan in plans])
+    addon = _active_addon_rate(db)
+    snapshots: list[dict] = []
+    for plan in plans:
+        ent = entitlements.get(plan.plan_code, {})
+        snapshots.append({
+            "plan": plan,
+            "monthly": _published_price(db, plan.plan_code, BillingPeriod.MONTHLY),
+            "annual": _published_price(db, plan.plan_code, BillingPeriod.ANNUAL),
+            "entitlements": ent,
+            "features": _plan_features(ent),
+            "benefits": _plan_benefits(ent),
+            "support": _support_label(ent, plan),
         })
-
-    lines.append({
-        "text": "Custom and enterprise commitments are quoted by sales - there's no self-serve price for them.",
-        "source_slugs": [pricing_slug],
-    })
-
-    all_claims = lines + knowledge_claims
-    text = (
-        "Here's what the current approved price catalog shows (monthly, before number "
-        "rental, usage, and taxes): "
-        + " ".join(claim["text"] for claim in all_claims)
+    paid = [snap for snap in snapshots if not _is_free_trial(snap)]
+    trial = next((snap for snap in snapshots if _is_free_trial(snap)), None)
+    active_rows = (
+        db.query(PriceCatalogEntry)
+        .join(Plan, Plan.plan_code == PriceCatalogEntry.plan_code)
+        .filter(
+            PriceCatalogEntry.status == CatalogEntryStatus.ACTIVE,
+            PriceCatalogEntry.billing_period == BillingPeriod.MONTHLY,
+            PriceCatalogEntry.market == "GLOBAL",
+            PriceCatalogEntry.is_placeholder.is_(False),
+        )
+        .all()
     )
-    return _build_response(
-        db=db,
-        response_type="answer",
-        intent_id="PLANS_OVERVIEW",
-        text=text,
-        claims=all_claims,
-        sources=sources,
-        actions=[("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
-        suggestions=[{"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"}],
-        verifiability_status="verified",
+    return paid, trial, addon, active_rows
+
+
+def _plan_name_tokens(plan: Plan) -> set[str]:
+    code = plan.plan_code.lower()
+    name = plan.name.lower()
+    tokens = {code, code.replace("_", " "), name}
+    tokens.update(part for part in name.split() if part)
+    return {token for token in tokens if token}
+
+
+def _mentioned_snapshots(text: str, snapshots: list[dict]) -> list[dict]:
+    lowered = text or ""
+    comparing = _asks_comparison(lowered)
+    mentioned: list[dict] = []
+    for snap in snapshots:
+        plan = snap["plan"]
+        tokens = _plan_name_tokens(plan)
+        matched = False
+        for token in tokens:
+            if not token:
+                continue
+            escaped = re.escape(token)
+            if not re.search(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", lowered):
+                continue
+            if comparing or len(token.split()) > 1 or "_" in token:
+                matched = True
+                break
+            # Single-word plan names ("Business", "Pro", "Scale") are also
+            # ordinary English words. Treat one as a plan reference only when
+            # the wording points to the plan ("the Starter plan", "for
+            # Business", "Business include?") rather than "my small business".
+            context = (
+                rf"(?:\b(?:the|a|an|and|or|vs\.?|versus|than|with|from|about|between|"
+                rf"compare|comparing|for|in|on|to|of|choose|choosing|pick|get|have|"
+                rf"offer|offers|need|does|do|is|are|can|could|should|would)\s+{escaped}\b)"
+                rf"|(?:\b{escaped}\s+(?:plan|plans|pricing|price|prices|tier|tiers|"
+                rf"subscription|limits?|features?|seats?|users?|include|includes|"
+                rf"offer|offers|cost|costs|vs\.?|versus)\b)"
+                rf"|(?:^\W*{escaped}\W*$)"
+            )
+            if re.search(context, lowered):
+                matched = True
+                break
+        if matched:
+            mentioned.append(snap)
+    return mentioned
+
+
+_UNKNOWN_PLAN_PATTERNS = [
+    r"\b([a-z][a-z0-9-]+)\s+(?:plan|plans|tier|tiers|pricing)\b",
+    r"\b(?:between|compare|comparing|versus|vs\.?|than|with)\s+([a-z][a-z0-9-]+)\b",
+    r"\b([a-z][a-z0-9-]+)\s+(?:vs\.?|versus|and)\b",
+    r"\b(?:about|is|are)\s+([a-z][a-z0-9-]+)\b",
+]
+
+_PLAN_STOPWORDS = {
+    "the", "a", "an", "this", "that", "these", "those", "your", "our", "my",
+    "their", "its", "each", "every", "any", "some", "all", "current",
+    "available", "offered", "paid", "free", "trial", "monthly", "annual",
+    "yearly", "plan", "plans", "pricing", "price", "prices", "cost", "costs",
+    "tier", "tiers", "subscription", "billing", "features", "feature", "limits",
+    "limit", "users", "user", "seats", "seat", "numbers", "number", "minutes",
+    "included", "include", "includes", "offer", "offers", "have", "has", "do",
+    "does", "is", "are", "can", "could", "should", "would", "what", "which",
+    "how", "when", "why", "who", "you", "we", "i", "me", "it", "they", "them",
+    "there", "here", "about", "for", "with", "from", "between", "compare",
+    "comparing", "difference", "differences", "versus", "vs", "and", "or",
+    "than", "to", "of", "in", "on", "at", "by", "as", "be", "best", "cheapest",
+    "cheaper", "cheap", "good", "right", "suitable", "recommend", "recommended",
+    "option", "options", "more", "most", "much", "many", "list", "show", "tell",
+    "give", "see", "one", "two", "three", "first", "next", "other", "another",
+    "different", "same", "new", "old", "it's", "what's",
+}
+
+
+def _unknown_plan_terms(text: str, snapshots: list[dict]) -> list[str]:
+    """Words used like plan names in the question that are not in the Plan
+    catalog (e.g. "Growth plan", "Growth vs Business")."""
+    lowered = text or ""
+    known: set[str] = set()
+    for snap in snapshots:
+        known.update(_plan_name_tokens(snap["plan"]))
+    unknown: list[str] = []
+    for pattern in _UNKNOWN_PLAN_PATTERNS:
+        for match in re.finditer(pattern, lowered):
+            term = match.group(1).strip()
+            if (
+                len(term) < 2
+                or term in known
+                or term in _PLAN_STOPWORDS
+                or term in unknown
+            ):
+                continue
+            unknown.append(term)
+    return unknown
+
+
+def _asks_free_trial(text: str) -> bool:
+    return bool(re.search(r"\b(free trial|trial period|trial|free plan|free access)\b", text))
+
+
+def _asks_comparison(text: str) -> bool:
+    return bool(re.search(r"\b(difference|differences|compare|comparison|versus|vs\.?|better than)\b", text))
+
+
+def _asks_annual(text: str) -> bool:
+    return bool(re.search(r"\b(annual|annually|yearly|per year|pay for a year|12 months)\b", text))
+
+
+def _asks_recommendation(text: str) -> bool:
+    return bool(re.search(
+        r"\b(best|recommend\w*|which plan|what plan|right plan|suitable|fit for|"
+        r"should i (choose|pick|get)|help me (choose|pick)|need a plan)\b",
+        text,
+    ))
+
+
+def _asks_users(text: str) -> bool:
+    return bool(re.search(
+        r"\b(how many (users|seats|team members|people|employees)|"
+        r"users? (per|in each|included)|seats? (per|in each|included))\b",
+        text,
+    ))
+
+
+def _extract_requirement(text: str, patterns: list[str]) -> int | None:
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            try:
+                return int(match.group(1))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _plan_highlights(snap: dict) -> str:
+    plan = snap["plan"]
+    ent = snap["entitlements"]
+    bits = [
+        f"up to {plan.max_team_seats:,} team seats",
+        f"up to {plan.max_numbers:,} local numbers",
+        f"{plan.monthly_voice_minutes:,} voice minutes/month",
+    ]
+    if _is_custom_quote(snap):
+        bits.append("custom-quoted terms")
+    elif ent.get("team.enabled"):
+        bits.append("team accounts")
+    else:
+        bits.append("solo account")
+    if ent.get("routing.advanced"):
+        bits.append("advanced routing")
+    if ent.get("routing.multi_market"):
+        bits.append("multi-market routing")
+    api_scope = ent.get("developer.api.scope")
+    if api_scope and str(api_scope).lower() != "none":
+        bits.append(f"API/webhooks {api_scope}")
+    else:
+        bits.append("no API/webhooks")
+    if plan.included_ai_receptionist_minutes:
+        bits.append(f"{plan.included_ai_receptionist_minutes:,} AI Receptionist minutes included")
+    elif not _is_custom_quote(snap):
+        bits.append("AI Receptionist add-on only")
+    return ", ".join(bits)
+
+
+def _key_differences_text(paid: list[dict]) -> str:
+    lines = ["Here are the key differences between the current plans:"]
+    for snap in paid:
+        plan = snap["plan"]
+        lines.append(
+            f"- {plan.name} ({_plan_monthly_display(snap)}): {_plan_highlights(snap)}; "
+            f"support: {snap['support'].rstrip('.')}."
+        )
+    return "\n".join(lines)
+
+
+def _comparison_deltas(first: dict, second: dict) -> list[str]:
+    a, b = first["plan"], second["plan"]
+    support_a = first["support"].rstrip(".")
+    support_b = second["support"].rstrip(".")
+    support_line = (
+        f"Support: {support_a} for both plans."
+        if support_a.lower() == support_b.lower()
+        else f"Support: {support_a} vs {support_b}."
     )
+    lines = [
+        f"Users: {a.max_team_seats:,} vs {b.max_team_seats:,} team seats.",
+        f"Local numbers: {a.max_numbers:,} vs {b.max_numbers:,}.",
+        f"Voice minutes/month: {a.monthly_voice_minutes:,} vs {b.monthly_voice_minutes:,}.",
+        f"Video minutes/month: {a.monthly_video_minutes:,} vs {b.monthly_video_minutes:,}.",
+        f"AI summaries/month: {a.monthly_ai_summaries:,} vs {b.monthly_ai_summaries:,}.",
+        (
+            "AI Receptionist minutes included/month: "
+            f"{a.included_ai_receptionist_minutes:,} vs "
+            f"{b.included_ai_receptionist_minutes:,}."
+        ),
+        support_line,
+    ]
+    added = [feature for feature in second["features"] if feature not in first["features"]]
+    if added:
+        lines.append(f"{b.name} adds: {'; '.join(added)}.")
+    removed = [feature for feature in first["features"] if feature not in second["features"]]
+    if removed:
+        lines.append(f"{a.name} adds: {'; '.join(removed)}.")
+    return [f"- {line}" for line in lines]
+
+
+def _recommend_snapshot(paid: list[dict], text: str) -> tuple[dict | None, dict]:
+    lowered = text.lower()
+    order = {snap["plan"].plan_code: idx for idx, snap in enumerate(paid)}
+    users = _extract_requirement(
+        lowered,
+        [
+            r"\b(\d+)\s*(?:users?|people|employees?|team members?|staff|seats?)\b",
+            r"\bteam of\s+(\d+)\b",
+        ],
+    )
+    numbers = _extract_requirement(lowered, [r"\b(\d+)\s*(?:local\s+)?numbers?\b"])
+
+    target: dict | None = None
+
+    def pick(field: str, required: int) -> dict | None:
+        nonlocal target
+        selected = next(
+            (snap for snap in paid if getattr(snap["plan"], field) >= required),
+            None,
+        )
+        if selected is None and paid:
+            selected = next((snap for snap in paid if _is_custom_quote(snap)), None) or paid[-1]
+        if selected is not None:
+            if target is None or order[selected["plan"].plan_code] > order[target["plan"].plan_code]:
+                target = selected
+        return selected
+
+    if users is not None:
+        pick("max_team_seats", users)
+    if numbers is not None:
+        pick("max_numbers", numbers)
+
+    if target is not None:
+        return target, {"users": users, "numbers": numbers, "matched": "requirements"}
+
+    target_code: str | None = None
+    if re.search(
+        r"\b(enterprise|regulated|procurement|tender|rfp|multi[- ]country|"
+        r"global rollout|custom contract|custom compliance|thousands|"
+        r"more than 60|over 60|100\+|1000\+)\b",
+        lowered,
+    ):
+        target_code = "enterprise"
+    elif re.search(
+        r"\b(multi[- ]location|multiple locations|multi[- ]market|multiple markets|"
+        r"across markets|more than 35|over 35)\b",
+        lowered,
+    ):
+        target_code = "scale"
+    elif re.search(
+        r"\b(high[- ]volume|higher[- ]volume|large volume|advanced routing|"
+        r"advanced reporting|api|integration|webhooks|ai receptionist|more ai|"
+        r"over 20|more than 20)\b",
+        lowered,
+    ):
+        target_code = "pro"
+    elif re.search(
+        r"\b(growing team|my team|our team|team of|employees|staff|multiple users|"
+        r"shared routing|business support|small team|several people)\b",
+        lowered,
+    ):
+        target_code = "business"
+    elif re.search(
+        r"\b(solo|freelancer|individual|just me|one person|new business|startup|"
+        r"start[- ]up|small business|small|basic|entry)\b",
+        lowered,
+    ):
+        target_code = "starter"
+
+    if target_code:
+        target = next(
+            (snap for snap in paid if snap["plan"].plan_code == target_code),
+            None,
+        )
+        if target is None and target_code == "enterprise" and paid:
+            target = paid[-1]
+    return target, {"users": users, "numbers": numbers, "matched": "keywords" if target else None}
+
+
+def _recommendation_reason(target: dict, details: dict, paid: list[dict]) -> str:
+    plan = target["plan"]
+    bits: list[str] = []
+    if details.get("users") is not None:
+        bits.append(f"about {details['users']} user(s)/team seat(s)")
+    if details.get("numbers") is not None:
+        bits.append(f"about {details['numbers']} local number(s)")
+    if bits:
+        seats_unit = "team seat" if plan.max_team_seats == 1 else "team seats"
+        numbers_unit = "local number" if plan.max_numbers == 1 else "local numbers"
+        covered = True
+        if details.get("users") is not None and details["users"] > plan.max_team_seats:
+            covered = False
+        if details.get("numbers") is not None and details["numbers"] > plan.max_numbers:
+            covered = False
+        if covered:
+            reason = (
+                f"You mentioned {' and '.join(bits)}. {plan.name} is the smallest listed "
+                f"tier that covers that, with up to {plan.max_team_seats:,} {seats_unit} "
+                f"and up to {plan.max_numbers:,} {numbers_unit}."
+            )
+        else:
+            reason = (
+                f"You mentioned {' and '.join(bits)}. No standard listed plan covers that "
+                f"in full; {plan.name} is the closest listed option with up to "
+                f"{plan.max_team_seats:,} {seats_unit} and up to {plan.max_numbers:,} "
+                f"{numbers_unit}, and final limits need to be confirmed with sales."
+            )
+    else:
+        seats_unit = "team seat" if plan.max_team_seats == 1 else "team seats"
+        numbers_unit = "local number" if plan.max_numbers == 1 else "local numbers"
+        reason = (
+            f"Your needs sound closest to {plan.name}: "
+            f"{_PLAN_BEST_FOR.get(plan.plan_code, 'confirm with sales whether this plan fits your requirements.')} "
+            f"It includes up to {plan.max_team_seats:,} {seats_unit}, up to "
+            f"{plan.max_numbers:,} {numbers_unit} and {plan.monthly_voice_minutes:,} "
+            "voice minutes/month."
+        )
+    idx = next((i for i, snap in enumerate(paid) if snap["plan"].plan_code == plan.plan_code), None)
+    if idx is not None and idx + 1 < len(paid):
+        next_plan = paid[idx + 1]["plan"]
+        reason += f" If you expect to grow beyond that, the next tier is {next_plan.name}."
+    return reason
+
+
+def _plans_overview(
+    db: Session, session: AssistantSession, *, text: str | None = None
+) -> AssistantMessageResponse:
+    """WF-06 conversational plans answer. Every plan name, limit, feature,
+    support tier and price is read live from the Plan, PlanEntitlement,
+    AIReceptionistAddonRate and PriceCatalogEntry tables - never invented
+    or hardcoded from a sample. Follow-up questions about a named plan,
+    differences, annual billing, user limits or a business requirement are
+    answered from the same snapshot. No pricing cards are emitted: the
+    answer lives in the normal chat bubble with allowlisted action links."""
+    paid, trial, addon, active_rows = _catalog_snapshot(db)
+    _, sources = _claims_from_rows(_knowledge_rows(db, "PLANS_OVERVIEW"))
+    verifiability = "verified" if active_rows else "qualified"
+    all_snaps = paid + ([trial] if trial else [])
+    lowered = (text or "").strip().lower()
+
+    def respond(
+        body: str,
+        claims_snaps: list[dict],
+        *,
+        actions: list[tuple[str, str]] | None = None,
+        verifiability_status: str | None = None,
+    ) -> AssistantMessageResponse:
+        return _build_response(
+            db=db,
+            response_type="answer",
+            intent_id="PLANS_OVERVIEW",
+            text=body,
+            claims=_claims_for_snapshots(claims_snaps),
+            sources=sources,
+            actions=actions or [("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
+            suggestions=_plan_suggestions(),
+            verifiability_status=verifiability_status or verifiability,
+        )
+
+    def overview_body() -> str:
+        if not paid:
+            return (
+                "I can't see any plans in the current catalog right now, so I can't "
+                "confirm plan names, prices or limits. Please check the Pricing page "
+                "or contact sales."
+            )
+        paragraphs: list[str] = []
+        if not active_rows:
+            paragraphs.append(
+                "Note: the live catalog has no plan prices marked ACTIVE right now, "
+                "so the figures below are the latest listed catalog entries where "
+                "available and are not yet active prices. I won't guess at missing "
+                "ones; the final price is confirmed at checkout."
+            )
+        plan_word = "plan" if len(paid) == 1 else "plans"
+        paragraphs.append(f"Zoiko Local offers {len(paid)} {plan_word}:")
+        entries = [
+            _plan_entry_text(snap, addon, index=index)
+            for index, snap in enumerate(paid, start=1)
+        ]
+        paragraphs.append("\n\n".join(entries))
+        if trial is not None:
+            paragraphs.append(_free_trial_summary(trial))
+        paragraphs.append(
+            "Prices exclude number rental, usage and applicable taxes, which are "
+            "confirmed at checkout."
+        )
+        paragraphs.append(_PLAN_FOLLOWUP_QUESTION)
+        return "\n\n".join(paragraphs)
+
+    def detail_response(snap: dict) -> AssistantMessageResponse:
+        body = "\n".join(_plan_entry_lines(snap, addon)) + "\n\n" + _PLAN_FOLLOWUP_QUESTION
+        if _is_custom_quote(snap):
+            actions = [("CONTACT_SALES", "primary"), ("PRICING", "secondary")]
+        else:
+            actions = [("START_FREE", "primary"), ("PRICING", "secondary")]
+        return respond(body, [snap], actions=actions)
+
+    def unknown_plan_response(term: str) -> AssistantMessageResponse:
+        available = ", ".join(snap["plan"].name for snap in paid)
+        body = (
+            f'I couldn\'t find a plan called "{term.title()}" in the current Zoiko '
+            "Local plan catalog, so its price, features and limits cannot currently "
+            f"be confirmed. The plans currently listed are: {available}.\n\n"
+            + _PLAN_FOLLOWUP_QUESTION
+        )
+        return respond(body, all_snaps)
+
+    def free_trial_response() -> AssistantMessageResponse:
+        if trial is None:
+            return respond(
+                "I can't confirm a free trial from the current plan catalog - no "
+                "Free Trial plan is listed right now.\n\n" + overview_body(),
+                paid,
+            )
+        body = "\n".join(_free_trial_entry_lines(trial, addon)) + "\n\n" + _PLAN_FOLLOWUP_QUESTION
+        return respond(
+            body,
+            [trial],
+            actions=[("START_FREE", "primary"), ("PRICING", "secondary")],
+        )
+
+    def annual_response() -> AssistantMessageResponse:
+        has_annual = any(snap["annual"] is not None for snap in paid)
+        paragraphs: list[str] = []
+        if has_annual:
+            paragraphs.append(
+                "Yes - annual prices are listed in the current plan catalog. Annual "
+                "billing is paid upfront; final totals including numbers, usage and "
+                "applicable taxes are confirmed at checkout."
+            )
+        else:
+            paragraphs.append(
+                "I can't confirm annual billing from the current plan catalog because "
+                "no annual plan prices are listed right now. Here is what the catalog "
+                "shows:"
+            )
+        if not active_rows:
+            paragraphs.append(
+                "Note: the live catalog has no plan prices marked ACTIVE right now, "
+                "so the monthly and annual figures below are the latest listed "
+                "catalog entries where available and are not yet active prices; "
+                "the final price is confirmed at checkout."
+            )
+        price_lines = ["Monthly and annual prices listed for each plan:"]
+        for snap in paid:
+            price_lines.append(
+                f"- {snap['plan'].name}: {_plan_monthly_display(snap)}; annual "
+                f"{_plan_annual_display(snap)}."
+            )
+        paragraphs.append("\n".join(price_lines))
+        if trial is not None:
+            paragraphs.append(_free_trial_summary(trial))
+        paragraphs.append(
+            "Annual prices cover the plan subscription only; number rental, usage "
+            "and taxes are additional and confirmed at checkout."
+        )
+        paragraphs.append(_PLAN_FOLLOWUP_QUESTION)
+        return respond("\n\n".join(paragraphs), all_snaps)
+
+    def users_response() -> AssistantMessageResponse:
+        lines = ["Here are the user limits (team seats) listed for each plan:"]
+        for snap in all_snaps:
+            plan = snap["plan"]
+            unit = "team seat" if plan.max_team_seats == 1 else "team seats"
+            if _is_custom_quote(snap):
+                lines.append(
+                    f"- {plan.name}: listed up to {plan.max_team_seats:,} {unit}; "
+                    "final limits are custom."
+                )
+            else:
+                lines.append(f"- {plan.name}: up to {plan.max_team_seats:,} {unit}.")
+        lines.append("")
+        lines.append(
+            "A team seat is a user seat in the workspace. Limits show the maximum "
+            "team seats each plan row lists."
+        )
+        lines.append("")
+        lines.append(_PLAN_FOLLOWUP_QUESTION)
+        return respond("\n".join(lines), all_snaps)
+
+    def comparison_response() -> AssistantMessageResponse:
+        unknown_terms = _unknown_plan_terms(lowered, all_snaps)
+        mentioned = _mentioned_snapshots(lowered, all_snaps)
+        prefixes: list[str] = []
+        if unknown_terms:
+            available = ", ".join(snap["plan"].name for snap in paid)
+            unknown_label = unknown_terms[0].title()
+            prefixes.append(
+                f'There isn\'t a "{unknown_label}" plan in the current plan catalog, '
+                f"so I can't compare a {unknown_label} plan. The plans that are "
+                f"actually available are: {available}."
+            )
+        selected = mentioned
+        if len(selected) == 1 and unknown_terms:
+            target = selected[0]
+            idx = next(
+                (i for i, snap in enumerate(paid) if snap["plan"].plan_code == target["plan"].plan_code),
+                None,
+            )
+            neighbor = None
+            if idx is not None:
+                if idx > 0:
+                    neighbor = paid[idx - 1]
+                elif idx + 1 < len(paid):
+                    neighbor = paid[idx + 1]
+            if neighbor is not None:
+                selected = [
+                    snap for snap in paid if snap["plan"].plan_code in {
+                        neighbor["plan"].plan_code, target["plan"].plan_code
+                    }
+                ]
+                prefixes.append(
+                    f"For reference, here is how {selected[0]['plan'].name} and "
+                    f"{selected[1]['plan'].name} compare:"
+                )
+        if len(selected) >= 2:
+            first, second = selected[0], selected[1]
+            if not prefixes:
+                prefixes.append(
+                    f"Here is how {first['plan'].name} and {second['plan'].name} compare "
+                    "from the current plan catalog:"
+                )
+            details = [
+                _plan_entry_text(snap, addon, index=index)
+                for index, snap in enumerate([first, second], start=1)
+            ]
+            body = (
+                "\n\n".join(prefixes)
+                + "\n\n"
+                + "\n\n".join(details)
+                + f"\n\nKey differences ({first['plan'].name} vs {second['plan'].name}):\n"
+                + "\n".join(_comparison_deltas(first, second))
+                + "\n\n"
+                + _PLAN_FOLLOWUP_QUESTION
+            )
+            return respond(body, [first, second])
+        if len(selected) == 1:
+            return detail_response(selected[0])
+        body = (
+            ("\n\n".join(prefixes) + "\n\n" if prefixes else "")
+            + _key_differences_text(paid)
+            + "\n\nTell me two plan names if you want a side-by-side comparison. "
+            + _PLAN_FOLLOWUP_QUESTION
+        )
+        return respond(body, paid)
+
+    def recommendation_response() -> AssistantMessageResponse:
+        target, details = _recommend_snapshot(paid, lowered)
+        if target is None:
+            guide_lines = [
+                "I can recommend a plan if you tell me a little about your needs. "
+                "How many users/team seats and local numbers do you need, and what "
+                "monthly voice, video or AI Receptionist volume do you expect?",
+                "",
+                "Quick guide from the current catalog:",
+            ]
+            for snap in paid:
+                plan = snap["plan"]
+                guide_lines.append(
+                    f"- {plan.name} ({_plan_monthly_display(snap)}): up to "
+                    f"{plan.max_team_seats:,} team seats and {plan.max_numbers:,} local "
+                    f"numbers; {_PLAN_BEST_FOR.get(plan.plan_code, 'confirm with sales.')}"
+                )
+            guide_lines.extend(["", _PLAN_FOLLOWUP_QUESTION])
+            return respond("\n".join(guide_lines), paid)
+        reason = _recommendation_reason(target, details, paid)
+        body = (
+            f"Based on your needs, I recommend {target['plan'].name}.\n\n"
+            + _plan_entry_text(target, addon)
+            + f"\n\nWhy this fits: {reason}\n\n"
+            + _PLAN_FOLLOWUP_QUESTION
+        )
+        if _is_custom_quote(target):
+            actions = [("CONTACT_SALES", "primary"), ("PRICING", "secondary")]
+        else:
+            actions = [("START_FREE", "primary"), ("PRICING", "secondary")]
+        return respond(body, [target], actions=actions)
+
+    if not paid:
+        return respond(
+            overview_body(),
+            [],
+            actions=[("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
+        )
+    if not lowered:
+        return respond(overview_body(), all_snaps)
+    if _asks_comparison(lowered):
+        return comparison_response()
+    if _asks_free_trial(lowered):
+        return free_trial_response()
+    if _asks_annual(lowered):
+        return annual_response()
+    unknown_terms = _unknown_plan_terms(lowered, all_snaps)
+    if unknown_terms:
+        return unknown_plan_response(unknown_terms[0])
+    if _asks_recommendation(lowered):
+        return recommendation_response()
+    mentioned = _mentioned_snapshots(lowered, all_snaps)
+    if len(mentioned) == 1:
+        return detail_response(mentioned[0])
+    if len(mentioned) >= 2:
+        return comparison_response()
+    if _asks_users(lowered):
+        return users_response()
+    return respond(overview_body(), all_snaps)
 
 
 def _activation_guide(db: Session, session: AssistantSession) -> AssistantMessageResponse:
@@ -919,6 +1914,11 @@ def _activation_guide(db: Session, session: AssistantSession) -> AssistantMessag
         claims=claims,
         sources=sources,
         actions=[("START_FREE", "primary"), ("GET_LOCAL_NUMBER", "secondary")],
+        suggestions=[
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
@@ -938,6 +1938,11 @@ def _contact_handoff(db: Session, session: AssistantSession) -> AssistantMessage
         claims=[],
         sources=[],
         actions=[("CONTACT_SALES", "primary"), ("CONTACT_SUPPORT", "secondary")],
+        suggestions=[
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+        ],
         verifiability_status="none",
     )
 
@@ -976,6 +1981,11 @@ def _porting_guide(db: Session, session: AssistantSession) -> AssistantMessageRe
         claims=claims,
         sources=sources,
         actions=[("PORTING", "primary"), ("CONTACT_SUPPORT", "secondary")],
+        suggestions=[
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
@@ -993,6 +2003,11 @@ def _emergency_info(db: Session, session: AssistantSession) -> AssistantMessageR
         claims=claims,
         sources=sources,
         actions=[("EMERGENCY_CALLING", "primary")],
+        suggestions=[
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
@@ -1010,6 +2025,11 @@ def _privacy_info(db: Session, session: AssistantSession) -> AssistantMessageRes
         claims=claims,
         sources=sources,
         actions=[("PRIVACY_POLICY", "primary")],
+        suggestions=[
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
         verifiability_status="qualified",
     )
 
@@ -1022,14 +2042,21 @@ def _unknown(db: Session, session: AssistantSession) -> AssistantMessageResponse
         response_type="unknown",
         intent_id=None,
         text=(
-            "I'm not sure I understood that. I can help with local numbers, calling, "
-            "the AI Receptionist, plans and pricing, porting, and getting started - "
-            "or I can connect you with a person."
+            "I can't verify that specific question from approved Zoiko Local sources. "
+            "I can help with local numbers, calling, the AI Receptionist, plans and "
+            "pricing, porting, activation, privacy, video, emergency-calling information, "
+            "and getting started - or I can connect you with a person. Please try a "
+            "suggested topic, add detail, or contact support/sales for anything I can't "
+            "answer."
         ),
         claims=[],
         sources=[],
         actions=[("CONTACT_SALES", "secondary")],
-        suggestions=_quick_start_suggestions(db),
+        suggestions=[
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
         verifiability_status="none",
     )
 

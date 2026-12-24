@@ -462,11 +462,94 @@ def test_plans_overview_reads_only_the_approved_catalog(client, db_session):
 
     body = _send(client, session, {"intent_id": "PLANS_OVERVIEW"}).json()
     assert body["verifiability_status"] == "verified"
-    assert "Chatbot Test Plan: USD 12.99/month, including up to 3 numbers, 2 team seats, and 100 voice minutes." in body["text"]
-    assert "AI Receptionist add-on: USD 29.00 per workspace/month (includes 100 minutes; 0.39 per extra minute)." in body["text"]
+    assert "plan_options" not in body
+    listed_plans = [
+        plan for plan in db_session.query(Plan).all() if plan.plan_code != "free_trial"
+    ]
+    assert f"Zoiko Local offers {len(listed_plans)} plans:" in body["text"]
+    assert "**Chatbot Test Plan (USD 12.99/month)**" in body["text"]
+    assert "- Monthly price: USD 12.99/month." in body["text"]
+    assert "- Users: Up to 2 team seats." in body["text"]
+    assert "- Profiles/channels: Up to 3 local numbers;" in body["text"]
+    assert "100 voice minutes/month; 50 video minutes/month; 10 AI summaries/month" in body["text"]
+    assert "- Support: Not listed in the plan entitlement catalog; confirm support availability at checkout." in body["text"]
+    assert "- Best for: Confirm with sales whether this plan fits your requirements." in body["text"]
+    assert "AI Receptionist: Not included; add-on available at USD 29.00/workspace/month (includes 100 minutes; USD 0.39 per extra minute)." in body["text"]
+    assert body["text"].rstrip().endswith(
+        "Would you like me to explain the features of a particular plan or help you choose the right plan for your business?"
+    )
+    assert [(a["destination_key"], a["style"]) for a in body["actions"]][0] == ("PRICING", "primary")
+    assert all(a["url"].startswith("/") for a in body["actions"])
     # Totals are always deferred to checkout, never quoted here (WF-06).
     assert "checkout" in body["text"].lower()
     assert all(c["source_slugs"] == ["pricing-product-page"] for c in body["claims"] if "Chatbot Test Plan" in c["text"])
+    assert 2 <= len(body["suggestions"]) <= 3
+    for suggestion in body["suggestions"]:
+        assert set(suggestion) == {"label", "value", "kind"}
+        assert suggestion["kind"] in {"intent", "country", "customer_type"}
+
+
+def test_plans_followups_use_the_same_catalog_data(client, db_session):
+    _seed_assistant_content(db_session)
+    session = _start_session(client, db_session)
+
+    detail = _send(client, session, {"text": "What is included in the Starter plan?"}).json()
+    assert detail["response_type"] == "answer"
+    assert detail["intent_id"] == "PLANS_OVERVIEW"
+    assert "**Starter (" in detail["text"]
+    for label in ("Monthly price:", "Annual price:", "Users:", "Profiles/channels:", "Features:", "Support:", "Best for:"):
+        assert label in detail["text"], label
+    assert "plan_options" not in detail
+    assert [(a["destination_key"], a["style"]) for a in detail["actions"]][0] == ("START_FREE", "primary")
+
+    users = _send(client, session, {"text": "How many users are included in each plan?"}).json()
+    assert users["intent_id"] == "PLANS_OVERVIEW"
+    assert "Starter: up to 1 team seat." in users["text"]
+    assert "Business: up to 20 team seats." in users["text"]
+    assert "Free Trial: up to 1 team seat." in users["text"]
+
+    annual = _send(client, session, {"text": "Can I pay annually?"}).json()
+    assert annual["intent_id"] == "PLANS_OVERVIEW"
+    assert "annual" in annual["text"].lower()
+    assert "Annual prices cover the plan subscription only" in annual["text"]
+
+    trial = _send(client, session, {"text": "Is there a free trial?"}).json()
+    assert trial["intent_id"] == "PLANS_OVERVIEW"
+    assert "**Free Trial (Free for 14 days)**" in trial["text"]
+    assert "- Monthly price: Free for 14 days." in trial["text"]
+    assert "- Users: Up to 1 team seat." in trial["text"]
+
+    recommendation = _send(
+        client, session, {"text": "Which plan is best for a small business?"}
+    ).json()
+    assert recommendation["intent_id"] == "PLANS_OVERVIEW"
+    assert "I recommend Starter." in recommendation["text"]
+    assert "Why this fits:" in recommendation["text"]
+
+    sized = _send(
+        client, session, {"text": "Which plan is best for 25 users and 12 local numbers?"}
+    ).json()
+    assert "I recommend Pro." in sized["text"]
+    assert "25 user(s)/team seat(s)" in sized["text"]
+    assert "12 local number(s)" in sized["text"]
+
+    unknown = _send(
+        client, session, {"text": "What is the difference between Growth and Business?"}
+    ).json()
+    assert unknown["response_type"] == "answer"
+    assert unknown["intent_id"] == "PLANS_OVERVIEW"
+    assert 'There isn\'t a "Growth" plan' in unknown["text"]
+    assert "Starter" in unknown["text"] and "Business" in unknown["text"]
+    assert "Key differences" in unknown["text"]
+
+    unknown_detail = _send(
+        client, session, {"text": "What is included in the Growth plan?"}
+    ).json()
+    assert unknown_detail["intent_id"] == "PLANS_OVERVIEW"
+    assert 'couldn\'t find a plan called "Growth"' in unknown_detail["text"]
+    assert "cannot currently be confirmed" in unknown_detail["text"]
+    assert "Starter, Business, Pro, Scale, Enterprise" in unknown_detail["text"]
+    assert all(c["source_slugs"] == ["pricing-product-page"] for c in unknown_detail["claims"])
 
 
 def test_plans_overview_degrades_honestly_with_no_visible_catalog(client, db_session):
@@ -475,7 +558,7 @@ def test_plans_overview_degrades_honestly_with_no_visible_catalog(client, db_ses
     session = _start_session(client, db_session)
 
     body = _send(client, session, {"intent_id": "PLANS_OVERVIEW"}).json()
-    assert "can't see approved plan prices" in body["text"]
+    assert "live catalog has no plan prices marked ACTIVE" in body["text"]
     assert body["verifiability_status"] == "qualified"
     assert any(a["destination_key"] == "PRICING" for a in body["actions"])
 
@@ -596,6 +679,48 @@ def test_general_faq_references_registered_knowledge_and_destinations():
         assert {key for key, _style in entry["actions"]} <= destination_keys
 
 
+def test_every_general_faq_entry_has_a_followup_suggestion():
+    # Non-handler entries must ship at least one follow-up suggestion so the
+    # widget's "Follow-up suggestions" menu always has content. Handler-based
+    # entries (coverage, plans_available, receptionist_answer_route) define
+    # their own suggestions in the service layer.
+    intent_ids = {intent["intent_id"] for intent in content.INTENTS}
+    for entry in content.GENERAL_FAQ:
+        if "handler" in entry:
+            continue
+        assert len(entry["suggestions"]) >= 2, entry["key"]
+        for suggestion in entry["suggestions"]:
+            assert suggestion["kind"] in ("intent", "country", "customer_type"), entry["key"]
+            if suggestion["kind"] == "intent":
+                assert suggestion["value"] in intent_ids, (entry["key"], suggestion)
+
+
+def test_every_non_terminal_build_response_has_suggestions():
+    """The widget renders follow-up suggestion chips from each answer's
+    suggestions array. Every _build_response call except the two terminal
+    safety paths (safety_urgent, sensitive_blocked) must pass at least one
+    suggestion."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(service.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_build_response"):
+            continue
+        kwargs = {kw.arg for kw in node.keywords}
+        response_type = None
+        for kw in node.keywords:
+            if kw.arg == "response_type":
+                try:
+                    response_type = ast.literal_eval(kw.value)
+                except Exception:
+                    pass
+        if response_type in ("safety_urgent", "sensitive_blocked"):
+            assert "suggestions" not in kwargs, f"_build_response at line {node.lineno} should not pass suggestions"
+        else:
+            assert "suggestions" in kwargs, f"_build_response at line {node.lineno} is missing suggestions"
+
+
 def test_coverage_question_is_answered_directly_from_public_market_registry(client, db_session):
     _seed_assistant_content(db_session)
     _create_test_countries(db_session)
@@ -651,6 +776,62 @@ def test_common_questions_get_direct_answers_instead_of_generic_deflection(clien
     for question, phrase in expected.items():
         body = _send(client, session, {"text": question}).json()
         assert body["response_type"] == "answer", question
-        assert phrase.lower() in body["text"].lower(), (question, body["text"])
+        if question == "What plans are available?":
+            # With plan rows in the shared dev database the handler answers
+            # with the numbered plan breakdown; on an unseeded database it
+            # degrades to a pointer to the pricing page. Both are valid.
+            plans_text = body["text"].lower()
+            assert (
+                "zoiko local offers" in plans_text or "pricing page" in plans_text
+            ), (question, body["text"])
+        else:
+            assert phrase.lower() in body["text"].lower(), (question, body["text"])
         assert "Which country do you need" not in body["text"], question
         assert "I'm not sure I understood" not in body["text"], question
+
+
+def test_general_questions_always_get_supported_or_honest_responses(client, db_session):
+    _seed_assistant_content(db_session)
+    session = _start_session(client, db_session)
+
+    limits = _send(client, session, {"text": "What can't you do?"}).json()
+    assert limits["response_type"] == "answer"
+    for phrase in ("buy or reserve numbers", "reset passwords", "change an account or plan", "confirm live availability"):
+        assert phrase in limits["text"].lower()
+
+    receptionist = _send(client, session, {"text": "What can it answer and route?"}).json()
+    assert receptionist["response_type"] == "answer"
+    assert "answers calls" in receptionist["text"].lower() or "answer calls" in receptionist["text"].lower()
+    assert receptionist["sources"], receptionist["text"]
+    assert receptionist["actions"]
+
+    trial = _send(client, session, {"text": "Is there a free trial?"}).json()
+    assert trial["response_type"] == "answer"
+    assert trial["intent_id"] == "PLANS_OVERVIEW"
+    assert "free trial" in trial["text"].lower()
+    assert "14 days" in trial["text"].lower() or "can't confirm a free trial" in trial["text"].lower()
+    assert trial["actions"], trial["text"]
+
+    unknown = _send(client, session, {"text": "What is the orbital shipping policy for lunar customers?"}).json()
+    assert unknown["text"].strip()
+    assert unknown["response_type"] == "unknown"
+    assert "can't verify" in unknown["text"].lower()
+    assert "never a guess" not in unknown["text"].lower()
+    assert unknown["suggestions"]
+    assert unknown["actions"]
+
+
+def test_knowledge_rows_falls_back_to_in_code_seeds(client, db_session):
+    """If a deployment never seeded the knowledge table, intent handlers
+    must still answer from the approved in-code seeds (content.KNOWLEDGE_SOURCES)."""
+    _seed_assistant_content(db_session)
+    db_session.query(AssistantKnowledgeSource).delete()
+    db_session.commit()
+    session = _start_session(client, db_session)
+
+    body = _send(client, session, {"intent_id": "RECEPTIONIST_OVERVIEW"}).json()
+    assert body["response_type"] == "answer", body
+    assert body["claims"], body["text"]
+    slugs = {slug for claim in body["claims"] for slug in claim["source_slugs"]}
+    assert {"ai-receptionist-product-page", "ai-receptionist-setup-help"} <= slugs
+    assert body["sources"]

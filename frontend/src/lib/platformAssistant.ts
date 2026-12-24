@@ -1,7 +1,19 @@
 import { ApiError } from "@/lib/api";
 import { getToken } from "@/lib/auth";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+const PRODUCTION_API_ORIGIN = "https://api.zoikolocal.com";
+const DEFAULT_API_ORIGIN = "http://localhost:8000";
+
+function apiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, "");
+
+  if (typeof window !== "undefined" && window.location.hostname === "app.zoikolocal.com") {
+    return PRODUCTION_API_ORIGIN;
+  }
+
+  return DEFAULT_API_ORIGIN;
+}
 
 export type PlatformModule =
   | "overview"
@@ -122,7 +134,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (!token) {
     throw new PlatformAssistantError("Sign in to continue.", 401);
   }
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${apiBaseUrl()}${path}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
