@@ -26,7 +26,7 @@ directory when this file was written.
 
 # Content version = the wireframe set this content was authored against.
 # Surfaced to clients in every bootstrap (WF-01 "content_version").
-CONTENT_VERSION = "wf-2026-11-19.3"
+CONTENT_VERSION = "wf-2026-12-24.1"
 
 # WF-12: en-US is the only reviewed, approved locale. Everything else
 # fails closed to en-US in the service layer (never machine-translated).
@@ -68,16 +68,25 @@ GENERAL_FAQ = [
         "suggestions": [
             {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
             {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
         ],
     },
     {
         "key": "capabilities",
-        "patterns": [r"\bwhat can you do\b", r"\bhow can you help\b", r"\bwhat do you (do|offer|support)\b"],
+        "patterns": [
+            r"\bwhat can you do\b",
+            r"\bhow can you help\b",
+            r"\bwhat do you (do|offer|support)\b",
+            r"\bwhat (can't|cannot|can not) you do\b",
+            r"\bwhat (can't|cannot|can not) you answer\b",
+            r"\bwhat are your (limits|limitations)\b",
+        ],
         "text": (
             "I can guide you through local number discovery, calling, the AI Receptionist, "
             "video meetings, plans and pricing, porting, activation, privacy, and "
-            "emergency-calling information. I cannot place calls, join meetings, change an "
-            "account, take payments, or confirm live availability."
+            "emergency-calling information. I cannot place calls, join meetings, buy or "
+            "reserve numbers, take payments, reset passwords, change an account or plan, "
+            "or confirm live availability."
         ),
         "source_slugs": [
             "get-local-number-product-page",
@@ -90,6 +99,7 @@ GENERAL_FAQ = [
         "suggestions": [
             {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
             {"label": "AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
         ],
     },
     {
@@ -116,7 +126,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["get-local-number-product-page", "verification-help-overview", "activation-help-overview"],
         "actions": [("GET_LOCAL_NUMBER", "primary")],
-        "suggestions": [{"label": "Start number discovery", "value": "NUMBER_DISCOVERY", "kind": "intent"}],
+        "suggestions": [
+            {"label": "Start number discovery", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        ],
     },
     {
         "key": "number_selection",
@@ -131,7 +145,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["get-local-number-product-page", "global-coverage-page"],
         "actions": [("GET_LOCAL_NUMBER", "primary"), ("GLOBAL_COVERAGE", "secondary")],
-        "suggestions": [{"label": "Start number discovery", "value": "NUMBER_DISCOVERY", "kind": "intent"}],
+        "suggestions": [
+            {"label": "Start number discovery", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
     },
     {
         "key": "assistant_limits",
@@ -147,7 +165,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["get-local-number-product-page", "pricing-product-page", "contact-support-page"],
         "actions": [("GET_LOCAL_NUMBER", "primary"), ("CONTACT_SUPPORT", "secondary")],
-        "suggestions": [],
+        "suggestions": [
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        ],
     },
     {
         "key": "plans_available",
@@ -159,7 +181,28 @@ GENERAL_FAQ = [
         "text": "",
         "source_slugs": ["pricing-product-page"],
         "actions": [("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
-        "suggestions": [{"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"}],
+        "suggestions": [
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
+        "handler": "PLANS_OVERVIEW",
+    },
+    {
+        "key": "free_trial",
+        "patterns": [
+            r"\bis there a free trial\b",
+            r"\bfree trial\b",
+            r"\btrial period\b",
+            r"\bis there (a )?trial\b",
+        ],
+        "text": "",
+        "source_slugs": ["pricing-product-page"],
+        "actions": [("START_FREE", "primary"), ("PRICING", "secondary")],
+        "suggestions": [
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
         "handler": "PLANS_OVERVIEW",
     },
     {
@@ -172,7 +215,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["pricing-product-page", "get-local-number-product-page"],
         "actions": [("PRICING", "primary")],
-        "suggestions": [{"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"}],
+        "suggestions": [
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
     },
     {
         "key": "exact_bill",
@@ -188,7 +235,10 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["pricing-product-page", "get-local-number-product-page"],
         "actions": [("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
-        "suggestions": [{"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"}],
+        "suggestions": [
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
     },
     {
         "key": "video",
@@ -200,7 +250,10 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["video-product-page"],
         "actions": [("VIDEO", "primary"), ("PRICING", "secondary")],
-        "suggestions": [{"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"}],
+        "suggestions": [
+            {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+        ],
     },
     {
         "key": "receptionist_features",
@@ -213,7 +266,25 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["ai-receptionist-product-page", "ai-receptionist-setup-help"],
         "actions": [("AI_RECEPTIONIST", "primary")],
-        "suggestions": [{"label": "See a fictional example", "value": "RECEPTIONIST_EXAMPLE", "kind": "intent"}],
+        "suggestions": [
+            {"label": "See a fictional example", "value": "RECEPTIONIST_EXAMPLE", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
+    },
+    {
+        "key": "receptionist_answer_route",
+        "patterns": [
+            r"\bwhat can it answer\b",
+            r"\bwhat can it route\b",
+            r"\bwhat can it answer and route\b",
+            r"\bwhat can (the|your|my) (ai\s+)?receptionist answer\b",
+            r"\bwhat can (the|your|my) (ai\s+)?receptionist route\b",
+        ],
+        "text": "",
+        "source_slugs": ["ai-receptionist-product-page"],
+        "actions": [("AI_RECEPTIONIST", "primary")],
+        "handler": "RECEPTIONIST_OVERVIEW",
     },
     {
         "key": "calling_features",
@@ -232,7 +303,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["cloud-calling-product-page", "calling-considerations-help"],
         "actions": [("CLOUD_CALLING", "primary")],
-        "suggestions": [{"label": "Get a local number", "value": "NUMBER_DISCOVERY", "kind": "intent"}],
+        "suggestions": [
+            {"label": "Get a local number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        ],
     },
     {
         "key": "porting_basics",
@@ -248,7 +323,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["porting-product-page", "porting-authorization-help"],
         "actions": [("PORTING", "primary")],
-        "suggestions": [],
+        "suggestions": [
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
     },
     {
         "key": "activation_steps",
@@ -260,7 +339,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["activation-help-overview", "first-call-readiness-help"],
         "actions": [("START_FREE", "primary"), ("GET_LOCAL_NUMBER", "secondary")],
-        "suggestions": [{"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"}],
+        "suggestions": [
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "See plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        ],
     },
     {
         "key": "activation_after_pick",
@@ -275,7 +358,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["activation-help-overview", "verification-help-overview", "first-call-readiness-help"],
         "actions": [("GET_LOCAL_NUMBER", "primary")],
-        "suggestions": [{"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"}],
+        "suggestions": [
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+        ],
     },
     {
         "key": "privacy",
@@ -293,7 +380,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["privacy-policy-page"],
         "actions": [("PRIVACY_POLICY", "primary")],
-        "suggestions": [],
+        "suggestions": [
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
     },
     {
         "key": "emergency",
@@ -310,7 +401,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["emergency-calling-product-page"],
         "actions": [("EMERGENCY_CALLING", "primary")],
-        "suggestions": [],
+        "suggestions": [
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
     },
     {
         "key": "support",
@@ -321,7 +416,11 @@ GENERAL_FAQ = [
         ),
         "source_slugs": ["contact-support-page"],
         "actions": [("CONTACT_SUPPORT", "primary"), ("CONTACT_SALES", "secondary")],
-        "suggestions": [],
+        "suggestions": [
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+            {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        ],
     },
 ]
 SAFETY_NOTICE = (
@@ -375,10 +474,17 @@ INTENTS = [
     {
         "intent_id": "PLANS_OVERVIEW",
         "title": "Plans & pricing",
-        "description": "Current approved plan prices and what affects your total.",
+        "description": "Current plan names, prices, limits, included features and how to choose a plan.",
         "keywords": [
             "pricing", "price", "prices", "plans", "plan", "cost", "costs", "how much",
             "subscription", "billing", "monthly fee", "per month", "cheapest", "tiers",
+            "monthly", "annual", "annually", "yearly", "annual price", "pay annually",
+            "compare", "comparison", "compare plans", "difference", "differences",
+            "versus", "vs", "users", "team seats", "seats", "limits", "features",
+            "recommend", "recommendation", "which plan", "best plan", "growth",
+            "free trial", "free plan", "free access", "trial",
+            "starter", "starter plan", "business", "business plan", "pro", "pro plan",
+            "scale", "scale plan", "enterprise", "enterprise plan",
         ],
         "sort_order": 40,
         "is_quick_start": True,
@@ -574,10 +680,10 @@ KNOWLEDGE_SOURCES = [
         "authority_class": "a3_product_content",
         "intent_id": "PLANS_OVERVIEW",
         "body": (
-            "Plan prices shown by this assistant come from Zoiko Local's approved "
-            "price catalog. Your final total also depends on number rental and "
-            "usage, and is calculated during secure checkout - the assistant never "
-            "quotes a custom total."
+            "Plan names, prices, limits, included features and support tiers shown by "
+            "this assistant come from Zoiko Local's plan and price catalog. Your final "
+            "total also depends on number rental and usage, and is calculated during "
+            "secure checkout - the assistant never quotes a custom total."
         ),
     },
     {
@@ -712,11 +818,11 @@ DESTINATIONS = [
     {"destination_key": "CLOUD_CALLING", "label": "Cloud Calling", "url": "/calling"},
     {"destination_key": "AI_RECEPTIONIST", "label": "AI Receptionist", "url": "/ai-receptionist"},
     {"destination_key": "VIDEO", "label": "Video Meetings", "url": "/video"},
-    {"destination_key": "PRICING", "label": "Plans & Pricing", "url": "/pricing"},
+    {"destination_key": "PRICING", "label": "Plans & Pricing", "url": "/pricing#core-plans"},
     {"destination_key": "PORTING", "label": "Number Porting", "url": "/number-porting"},
     {"destination_key": "EMERGENCY_CALLING", "label": "Emergency Calling", "url": "/emergency-calling"},
-    {"destination_key": "START_FREE", "label": "Start Free", "url": "/start-free"},
-    {"destination_key": "CONTACT_SALES", "label": "Talk to Sales", "url": "/contact-sales"},
+    {"destination_key": "START_FREE", "label": "Start Free", "url": "/start-free#start-form"},
+    {"destination_key": "CONTACT_SALES", "label": "Talk to Sales", "url": "/contact-sales#request-sales-consultation"},
     {"destination_key": "CONTACT_SUPPORT", "label": "Contact Support", "url": "/contact-support"},
     {"destination_key": "PRIVACY_POLICY", "label": "Privacy Policy", "url": "/zoiko-local-privacy-policy"},
     {"destination_key": "GLOBAL_COVERAGE", "label": "Global Coverage", "url": "/global-coverage"},

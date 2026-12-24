@@ -45,7 +45,11 @@ export default function AnswerCard({ message, feedbackDisabled, onFeedback }: Pr
         <span aria-hidden="true">·</span>
         <span>{message.risk_tier}</span>
       </div>
-      {notice ?? <div className="space-y-2">{blocks}</div>}
+      {notice ?? (
+        <div className="space-y-2">
+          {blocks.length > 0 ? blocks : <p className="text-sm leading-6 text-slate-700">I can&apos;t verify that from approved Zoiko Local sources yet. Please try a suggested topic or contact support.</p>}
+        </div>
+      )}
       {message.evidence.length > 0 && (
         <div className="mt-3 flex flex-wrap gap-2" aria-label="Evidence">
           {message.evidence.map((item) => (

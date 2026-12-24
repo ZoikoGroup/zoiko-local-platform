@@ -1,5 +1,16 @@
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+const PRODUCTION_API_ORIGIN = "https://api.zoikolocal.com";
+const DEFAULT_API_ORIGIN = "http://localhost:8000";
+
+function apiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, "");
+
+  if (typeof window !== "undefined" && window.location.hostname === "app.zoikolocal.com") {
+    return PRODUCTION_API_ORIGIN;
+  }
+
+  return DEFAULT_API_ORIGIN;
+}
 
 export type User = {
   id: string;
@@ -66,7 +77,7 @@ async function request<T>(
   // the browser generates its own multipart boundary, and overriding it
   // with application/json breaks the upload silently server-side.
   const isFormData = options.body instanceof FormData;
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetch(`${apiBaseUrl()}${path}`, {
     ...options,
     headers: {
       ...(isFormData ? {} : { "Content-Type": "application/json" }),
@@ -1645,7 +1656,7 @@ export function listCalls(token: string, limit?: number): Promise<CallLogEntry[]
 // route instead (same Bearer-token pattern as exportAnalyticsCsv), which
 // fetches the audio server-side and streams it back.
 export async function getCallRecordingBlob(token: string, callSid: string): Promise<Blob> {
-  const response = await fetch(`${API_BASE_URL}/media/voice/calls/${callSid}/recording`, {
+  const response = await fetch(`${apiBaseUrl()}/media/voice/calls/${callSid}/recording`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!response.ok) {
@@ -1728,7 +1739,7 @@ export function listVoicemails(token: string): Promise<VoicemailEntry[]> {
 // See getCallRecordingBlob's comment - same reason a voicemail's raw
 // recording_url can't be opened directly in a browser.
 export async function getVoicemailRecordingBlob(token: string, voicemailId: string): Promise<Blob> {
-  const response = await fetch(`${API_BASE_URL}/media/voicemail/${voicemailId}/recording`, {
+  const response = await fetch(`${apiBaseUrl()}/media/voicemail/${voicemailId}/recording`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!response.ok) {
@@ -2993,7 +3004,7 @@ export function getAnalyticsOverview(token: string, days: number): Promise<Analy
 }
 
 export async function exportAnalyticsCsv(token: string, days: number): Promise<Blob> {
-  const response = await fetch(`${API_BASE_URL}/analytics/export.csv?days=${days}`, {
+  const response = await fetch(`${apiBaseUrl()}/analytics/export.csv?days=${days}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!response.ok) {
