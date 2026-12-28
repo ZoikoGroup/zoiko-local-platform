@@ -125,6 +125,29 @@ class Suggestion(BaseModel):
     kind: str
 
 
+class PlanCard(BaseModel):
+    """Structured plan card for rich chat rendering. All values come from
+    approved plan/catalog/entitlement data - never invented."""
+
+    plan_code: str
+    name: str
+    tagline: str | None = None
+    best_for: str | None = None
+    monthly_price: str | None = None
+    annual_price: str | None = None
+    price_note: str | None = None
+    users: str | None = None
+    limits: list[str] = Field(default_factory=list)
+    features: list[str] = Field(default_factory=list)
+    support: str | None = None
+    cta_label: str | None = None
+    cta_url: str | None = None
+    secondary_label: str | None = None
+    secondary_url: str | None = None
+    recommended: bool = False
+    is_free_trial: bool = False
+
+
 class AssistantMessageResponse(BaseModel):
     """WF-01/WF-11 response envelope. response_type is one of:
     guidance | answer | safety_urgent | sensitive_blocked | unknown.
@@ -146,3 +169,4 @@ class AssistantMessageResponse(BaseModel):
     verifiability_status: str
     locale_used: str
     content_version: str
+    plan_cards: list[PlanCard] = Field(default_factory=list)

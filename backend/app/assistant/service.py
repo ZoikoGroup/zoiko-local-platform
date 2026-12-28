@@ -35,6 +35,7 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
+import httpx
 from sqlalchemy.orm import Session
 
 from app.assistant import content
@@ -59,6 +60,7 @@ from app.billing.models import (
 )
 from app.billing.service import get_active_price_catalog_entry
 from app.compliance.models import ComplianceRule
+from app.core.config import settings
 from app.core.ids import new_uuid
 from app.integrations.cache.redis import cache_get, cache_set
 from app.numbering.numbers.models import (
@@ -84,6 +86,30 @@ _BOOTSTRAP_CACHE_TTL_SECONDS = 60
 _PUBLIC_MARKET_STATUSES = {MarketActivationStatus.OPEN, MarketActivationStatus.RESTRICTED}
 
 _VALID_CUSTOMER_TYPES = {"business", "personal"}
+
+# Common ways a visitor types a market into chat. Labels map onto ISO
+# codes that must still exist in SupportedCountry - these aliases never
+# invent a market, they only resolve a stored row.
+_COUNTRY_ALIASES = {
+    "usa": "US",
+    "u s a": "US",
+    "united states of america": "US",
+    "uk": "GB",
+    "u k": "GB",
+    "great britain": "GB",
+}
+
+_CUSTOMER_TYPE_REPLIES = {
+    "business": "business",
+    "a business": "business",
+    "for business": "business",
+    "for a business": "business",
+    "my business": "business",
+    "personal": "personal",
+    "personal use": "personal",
+    "for personal": "personal",
+    "for personal use": "personal",
+}
 
 _ANON_ACTOR = "anonymous_public_visitor"
 
@@ -289,15 +315,59 @@ def handle_message(
             verifiability_status="none",
         )
 
+    elif text and _match_small_talk(text) is not None:
+        response = _small_talk_response(db, _match_small_talk(text))
+
     elif text and _match_general_faq(text) is not None:
         response = _general_faq_response(db, _match_general_faq(text), session, text=text)
 
     else:
         intent = _resolve_intent(db, intent_id=intent_id, text=text)
+        if selection is None and text and intent_id in (None, "NUMBER_DISCOVERY"):
+            inferred = _inferred_discovery_selection(
+                db,
+                text,
+                flow=dict(session.flow_context or {}),
+                intent_id=intent.intent_id if intent is not None else None,
+            )
+            if inferred is not None:
+                selection = inferred
+                intent = _resolve_intent(db, intent_id="NUMBER_DISCOVERY", text=None)
         if intent is None:
             # Unknown text, unknown/stale intent_id, or no usable input
             # at all - honest non-comprehension, never a guess (WF-01).
-            response = _unknown(db, session)
+            # When explicitly enabled, a clearly-labelled general-knowledge
+            # helper may answer non-Zoiko questions; otherwise stay honest.
+            if text and _is_zoiko_local_question(text):
+                about = _about_zoiko_local_response(db, session, text=text)
+                general = _general_llm_response(db, text) if about is None else None
+                response = about or general or _unknown(db, session)
+            else:
+                general = _general_llm_response(db, text) if text else None
+                if general is not None:
+                    response = general
+                elif text:
+                    # Helpful last resort when no grounded answer/model answer is available.
+                    # Keep response_type "unknown" (contract/tests) but give a useful message.
+                    response = _build_response(
+                        db=db,
+                        response_type="unknown",
+                        text=(
+                            "I can't verify that specific question from approved Zoiko Local sources. "
+                            "Please rephrase with a bit more detail, or ask about plans, pricing, local numbers, calling, AI Receptionist, porting, setup, privacy, or support."
+                        ),
+                        claims=[],
+                        sources=[],
+                        actions=[("GET_LOCAL_NUMBER", "secondary"), ("PRICING", "secondary")],
+                        suggestions=[
+                            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+                            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+                            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+                        ],
+                        verifiability_status="none",
+                    )
+                else:
+                    response = _unknown(db, session)
         elif intent.intent_id == "NUMBER_DISCOVERY":
             # The discovery flow also accepts a typed selection payload
             # alongside an explicit chip/text trigger (WF-02).
@@ -351,6 +421,269 @@ def _match_general_faq(text: str) -> dict | None:
     for entry in content.GENERAL_FAQ:
         if any(re.search(pattern, value, re.IGNORECASE) for pattern in entry["patterns"]):
             return entry
+    return None
+
+
+def _is_zoiko_local_question(text: str) -> bool:
+    value = (text or "").strip().lower()
+    if not value:
+        return False
+    return bool(re.search(r"\b(zoiko\s*local|zoikolocal|this platform|this website|this site|your platform|your service|your company|your product)\b", value))
+
+
+def _about_zoiko_local_response(db: Session, session: AssistantSession | None = None, text: str | None = None) -> AssistantMessageResponse | None:
+    about = next((entry for entry in content.GENERAL_FAQ if entry.get("key") == "about"), None)
+    if not about:
+        return None
+    return _general_faq_response(db, about, session, text=text or "What is Zoiko Local?")
+
+
+_SMALL_TALK_RESPONSES = {
+    "thanks": (
+        "You're welcome! If you have another question about Zoiko Local, I can help with "
+        "numbers, calling, the AI Receptionist, plans and pricing, porting, or getting started."
+    ),
+    "goodbye": (
+        "Goodbye! You can reopen this chat any time you have questions about Zoiko Local."
+    ),
+    "how_are_you": (
+        "I'm an automated assistant, so I don't have feelings - but I'm ready to help. Ask "
+        "me about local numbers, calling, the AI Receptionist, plans and pricing, porting, "
+        "privacy, or getting started."
+    ),
+    "ack": (
+        "Got it. If you'd like, I can help with local numbers, calling, the AI Receptionist, "
+        "plans and pricing, porting, or getting started."
+    ),
+}
+_SMALL_TALK_PATTERNS = [
+    (
+        "thanks",
+        re.compile(
+            r"^(?:thanks|thank you|many thanks|thanks a lot|thank you so much|cheers|"
+            r"appreciate it|thx)[.! ]*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "goodbye",
+        re.compile(r"^(?:bye|bye bye|goodbye|good bye|see you|see ya|take care|later)[.! ]*$", re.IGNORECASE),
+    ),
+    (
+        "how_are_you",
+        re.compile(
+            r"^(?:how are you|how're you|how is it going|how's it going|what's up|whats up|"
+            r"how are you doing)[?!. ]*$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ack",
+        re.compile(
+            r"^(?:ok|okay|k|got it|i see|alright|all right|cool|nice|great|perfect|"
+            r"sounds good)[.! ]*$",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+
+def _match_small_talk(text: str) -> str | None:
+    value = (text or "").strip()
+    for kind, pattern in _SMALL_TALK_PATTERNS:
+        if pattern.match(value):
+            return kind
+    return None
+
+
+def _small_talk_response(db: Session, kind: str) -> AssistantMessageResponse:
+    return _build_response(
+        db=db,
+        response_type="answer",
+        text=_SMALL_TALK_RESPONSES[kind],
+        claims=[],
+        sources=[],
+        actions=[("GET_LOCAL_NUMBER", "secondary")],
+        suggestions=[
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
+        verifiability_status="none",
+    )
+
+
+_OLLAMA_SYSTEM_PROMPT = (
+    "You are a helpful general-knowledge assistant embedded in the Zoiko Local website chat. "
+    "Answer the user's general question accurately and clearly in 1-3 short plain sentences. "
+    "Rules: never mention or invent facts about Zoiko Local, its plans, prices, coverage, "
+    "numbers, accounts, orders, policies or availability. If the question is about Zoiko "
+    "Local, an account, live/real-time information such as weather, news, stock/crypto prices or the "
+    "current time, or you are not confident about the facts, reply with exactly "
+    "CANNOT_VERIFY. Do not use markdown or URLs."
+)
+# Zoiko Local / account / commerce terms never go to the free-form helper -
+# those stay on the grounded deterministic path or the honest unknown reply.
+_GENERAL_LLM_BLOCKLIST = re.compile(
+    r"\b(?:zoiko|plans?|prices?|pricing|subscriptions?|billing|invoices?|refunds?|"
+    r"numbers?|phones?|porting|port|receptionists?|accounts?|passwords?|coverage|"
+    r"countr(?:y|ies)|orders?|payments?|checkout|sign ?up|log ?in|cancel|discounts?|"
+    r"coupons?|trials?|free plan|launching|markets?)\b",
+    re.IGNORECASE,
+)
+_DISCOVERY_COUNTRY_CUE = re.compile(
+    r"\b(?:zoiko|numbers?|phones?|local|available|availability|coverage|cover|operate|"
+    r"operates|supported|support|markets?|countr(?:y|ies)|launching|business|personal|"
+    r"i am|i'm|we are|we're|based|located)\b",
+    re.IGNORECASE,
+)
+
+
+_COMMON_EN_TOKENS = {
+    "what", "who", "where", "when", "why", "how", "is", "are", "was", "were",
+    "do", "does", "did", "can", "could", "should", "would", "will", "may",
+    "tell", "me", "please", "explain", "define", "meaning", "mean", "about",
+    "the", "a", "an", "to", "for", "of", "in", "on", "and", "or", "i", "you",
+    "we", "they", "it", "my", "your", "help", "need", "want", "know", "get",
+    "find", "show", "which", "best", "difference", "between", "vs", "versus",
+    "much", "many", "cost", "price", "compare", "plan", "plans", "number",
+    "numbers", "call", "calling", "video", "hello", "hi", "thanks", "thank",
+}
+
+
+def _ollama_general_answer(text: str) -> str | None:
+    """Optional local general-knowledge fallback. Returns None whenever the
+    feature is off, the text touches Zoiko/account/commerce topics, or the
+    local model is unreachable or declines with CANNOT_VERIFY."""
+    if not settings.public_assistant_general_llm_enabled:
+        return None
+    value = (text or "").strip()
+    if not value or _GENERAL_LLM_BLOCKLIST.search(value):
+        return None
+    tokens = re.findall(r"[a-z']+", value.lower())
+    if not tokens or not any(t in _COMMON_EN_TOKENS for t in tokens):
+        return None
+    try:
+        response = httpx.post(
+            f"{settings.public_assistant_ollama_url.rstrip('/')}/api/chat",
+            json={
+                "model": settings.public_assistant_ollama_model,
+                "stream": False,
+                "messages": [
+                    {"role": "system", "content": _OLLAMA_SYSTEM_PROMPT},
+                    {"role": "user", "content": value[:1000]},
+                ],
+                "options": {"temperature": 0.2, "num_predict": 160},
+            },
+            timeout=settings.public_assistant_ollama_timeout_seconds,
+        )
+        response.raise_for_status()
+        data = response.json()
+        answer = ((data.get("message") or {}).get("content") or "").strip()
+    except Exception as exc:  # noqa: BLE001 - optional helper must never break chat
+        logger.warning("public assistant general fallback unavailable: %s", type(exc).__name__)
+        return None
+    answer = " ".join(answer.split())
+    if not answer or "CANNOT_VERIFY" in answer.upper():
+        return None
+    if len(answer) > 600:
+        answer = answer[:600].rsplit(" ", 1)[0] + "..."
+    return answer
+
+
+def _general_llm_response(db: Session, text: str) -> AssistantMessageResponse | None:
+    answer = _ollama_general_answer(text)
+    if not answer:
+        return None
+    return _build_response(
+        db=db,
+        response_type="answer",
+        intent_id=None,
+        text=(
+            "General answer (from a local AI model, not from Zoiko Local's approved "
+            f"sources): {answer}"
+        ),
+        claims=[],
+        sources=[],
+        actions=[("CONTACT_SUPPORT", "secondary")],
+        suggestions=[
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
+        verifiability_status="none",
+    )
+
+
+def _normalize_choice_text(text: str) -> str:
+    value = text.strip().lower().replace("&", " and ")
+    value = re.sub(r"[^a-z0-9\s]", " ", value)
+    return " ".join(value.split())
+
+
+def _strip_choice_fillers(value: str) -> str:
+    previous = None
+    while value != previous:
+        previous = value
+        value = re.sub(r"^(?:in|for|the|a|an|to|within|from)\s+", "", value)
+        value = re.sub(r"\s+(?:please|thanks|thank you)$", "", value)
+    return value
+
+
+def _inferred_discovery_selection(
+    db: Session, text: str, *, flow: dict, intent_id: str | None
+) -> dict | None:
+    """WF-02 also accepts a typed answer to its own prompt ("United
+    States", "business", "personal use") even when the visitor has no
+    country chip to click. Only stored country names/codes/aliases and
+    the two customer-type enums can be inferred, so free text can never
+    put an unvalidated value into flow_context."""
+    normalized = _normalize_choice_text(text)
+    if not normalized:
+        return None
+    bare = _strip_choice_fillers(normalized)
+    discovery_intent = intent_id in (None, "NUMBER_DISCOVERY")
+    has_country = bool(flow.get("country"))
+
+    customer_type = _CUSTOMER_TYPE_REPLIES.get(bare) or _CUSTOMER_TYPE_REPLIES.get(normalized)
+    if customer_type and (has_country or discovery_intent or (normalized == "personal" and intent_id is None)):
+        return {"customer_type": customer_type}
+
+    if not discovery_intent:
+        return None
+
+    countries = db.query(SupportedCountry).all()
+    for country in countries:
+        name = _normalize_choice_text(country.name)
+        alias_code = _COUNTRY_ALIASES.get(bare) or _COUNTRY_ALIASES.get(normalized)
+        if (
+            bare == name
+            or normalized == name
+            or bare == country.code.lower()
+            or (alias_code is not None and alias_code == country.code.upper())
+        ):
+            return {"country": country.code}
+
+    # A full country name inside a discovery question ("I need a local
+    # number in the United States") is also an explicit country answer.
+    # Unrelated general questions that merely name a country ("What is
+    # the capital of France?") must not be hijacked into the discovery
+    # flow, so substring inference requires a discovery/availability cue.
+    # Short two-letter codes are deliberately excluded here because words
+    # like "us" occur in ordinary sentences ("a number for us").
+    if not _DISCOVERY_COUNTRY_CUE.search(normalized):
+        return None
+    for country in countries:
+        name = _normalize_choice_text(country.name)
+        if name and re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", normalized):
+            return {"country": country.code}
+    for alias, code in _COUNTRY_ALIASES.items():
+        if len(alias) <= 3:
+            continue
+        if any(c.code.upper() == code for c in countries) and re.search(
+            rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", normalized
+        ):
+            return {"country": code}
     return None
 
 
@@ -512,6 +845,7 @@ def _build_response(
     intent_id: str | None = None,
     flow_step: str | None = None,
     verifiability_status: str = "qualified",
+    plan_cards: list[dict] | None = None,
     db: Session | None = None,
 ) -> AssistantMessageResponse:
     """Assembles the WF-11 envelope. `actions` arrive as
@@ -551,6 +885,7 @@ def _build_response(
         verifiability_status=verifiability_status,
         locale_used=content.DEFAULT_LOCALE,
         content_version=content.CONTENT_VERSION,
+        plan_cards=plan_cards or [],
     )
 
 
@@ -608,6 +943,17 @@ def _number_discovery(db: Session, session: AssistantSession, *, selection: dict
     session.flow_context = flow
 
     if "country" not in flow:
+        has_public_market = (
+            db.query(SupportedCountry.id)
+            .filter(SupportedCountry.market_status.in_(_PUBLIC_MARKET_STATUSES))
+            .first()
+            is not None
+        )
+        if not has_public_market:
+            # Asking "which country?" with no selectable public markets would
+            # loop the visitor. Answer coverage honestly instead (launching
+            # markets are named as upcoming, never offered as available).
+            return _coverage_answer(db)
         return _build_response(
             db=db,
             response_type="guidance",
@@ -1620,6 +1966,79 @@ def _recommendation_reason(target: dict, details: dict, paid: list[dict]) -> str
     return reason
 
 
+def _plan_limits(snap: dict) -> list[str]:
+    plan = snap["plan"]
+    limits = [
+        f"Up to {plan.max_team_seats:,} team seat{'s' if plan.max_team_seats != 1 else ''}",
+        f"Up to {plan.max_numbers:,} local number{'s' if plan.max_numbers != 1 else ''}",
+        f"{plan.monthly_voice_minutes:,} voice minutes/month",
+        f"{plan.monthly_video_minutes:,} video minutes/month",
+        f"Up to {plan.max_video_participants:,} video participant{'s' if plan.max_video_participants != 1 else ''} per room",
+        f"{plan.monthly_ai_summaries:,} AI summaries/month",
+    ]
+    if plan.included_ai_receptionist_minutes:
+        limits.append(f"{plan.included_ai_receptionist_minutes:,} AI Receptionist minutes included/month")
+    return limits
+
+
+def _price_amount(entry: PriceCatalogEntry | None) -> str | None:
+    if entry is None:
+        return None
+    whole, cents = divmod(entry.amount_minor_units, 100)
+    return f"{entry.currency_code} {whole:,}.{cents:02d}"
+
+
+def _plan_card(snap: dict, *, recommended: bool = False) -> dict:
+    plan = snap["plan"]
+    code = plan.plan_code
+    is_trial = _is_free_trial(snap)
+    is_custom = _is_custom_quote(snap)
+    monthly = "Custom quote" if is_custom else _price_amount(snap.get("monthly"))
+    annual = "Custom quote" if is_custom else _price_amount(snap.get("annual"))
+    cta_label = "Contact sales" if is_custom else ("Start free trial" if is_trial else "Choose plan")
+    cta_url = "/contact-sales#request-sales-consultation" if is_custom else "/start-free#start-form"
+    price_note = None
+    if is_custom:
+        price_note = "Custom pricing based on geography, usage, AI, compliance and support needs."
+    elif monthly:
+        price_note = "Per month, plus number rental, usage and applicable taxes where applicable."
+    elif is_trial:
+        days = int(plan.trial_days or 0)
+        monthly = f"Free for {days} days" if days else "Free trial"
+        annual = None
+        price_note = "Trial availability and final terms are confirmed at checkout."
+    else:
+        price_note = "Price not listed as active in the current catalog. Confirm on the pricing page."
+
+    return {
+        "plan_code": code,
+        "name": plan.name,
+        "tagline": _PLAN_BEST_FOR.get(code),
+        "best_for": _PLAN_BEST_FOR.get(code),
+        "monthly_price": monthly,
+        "annual_price": annual,
+        "price_note": price_note,
+        "users": f"Up to {plan.max_team_seats:,} team seat{'s' if plan.max_team_seats != 1 else ''}",
+        "limits": _plan_limits(snap),
+        "features": list(snap["features"]),
+        "support": snap["support"],
+        "cta_label": cta_label,
+        "cta_url": cta_url,
+        "secondary_label": "View details",
+        "secondary_url": f"prompt:Tell me about the {plan.name} plan",
+        "recommended": recommended,
+        "is_free_trial": is_trial,
+    }
+
+
+def _plan_cards_for(snaps: list[dict], *, recommend_code: str | None = None) -> list[dict]:
+    cards = []
+    for snap in snaps:
+        code = snap["plan"].plan_code
+        cards.append(_plan_card(snap, recommended=(recommend_code == code)))
+    return cards
+
+
 def _plans_overview(
     db: Session, session: AssistantSession, *, text: str | None = None
 ) -> AssistantMessageResponse:
@@ -1642,6 +2061,7 @@ def _plans_overview(
         *,
         actions: list[tuple[str, str]] | None = None,
         verifiability_status: str | None = None,
+        plan_cards: list[dict] | None = None,
     ) -> AssistantMessageResponse:
         return _build_response(
             db=db,
@@ -1653,6 +2073,7 @@ def _plans_overview(
             actions=actions or [("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
             suggestions=_plan_suggestions(),
             verifiability_status=verifiability_status or verifiability,
+            plan_cards=plan_cards,
         )
 
     def overview_body() -> str:
@@ -1681,7 +2102,7 @@ def _plans_overview(
             paragraphs.append(_free_trial_summary(trial))
         paragraphs.append(
             "Prices exclude number rental, usage and applicable taxes, which are "
-            "confirmed at checkout."
+            "confirmed at checkout. See the Pricing page for full details."
         )
         paragraphs.append(_PLAN_FOLLOWUP_QUESTION)
         return "\n\n".join(paragraphs)
@@ -1692,7 +2113,7 @@ def _plans_overview(
             actions = [("CONTACT_SALES", "primary"), ("PRICING", "secondary")]
         else:
             actions = [("START_FREE", "primary"), ("PRICING", "secondary")]
-        return respond(body, [snap], actions=actions)
+        return respond(body, [snap], actions=actions, plan_cards=_plan_cards_for([snap]))
 
     def unknown_plan_response(term: str) -> AssistantMessageResponse:
         available = ", ".join(snap["plan"].name for snap in paid)
@@ -1702,7 +2123,7 @@ def _plans_overview(
             f"be confirmed. The plans currently listed are: {available}.\n\n"
             + _PLAN_FOLLOWUP_QUESTION
         )
-        return respond(body, all_snaps)
+        return respond(body, all_snaps, plan_cards=_plan_cards_for(all_snaps))
 
     def free_trial_response() -> AssistantMessageResponse:
         if trial is None:
@@ -1710,12 +2131,14 @@ def _plans_overview(
                 "I can't confirm a free trial from the current plan catalog - no "
                 "Free Trial plan is listed right now.\n\n" + overview_body(),
                 paid,
+                plan_cards=_plan_cards_for(all_snaps),
             )
-        body = "\n".join(_free_trial_entry_lines(trial, addon)) + "\n\n" + _PLAN_FOLLOWUP_QUESTION
+        body = _free_trial_summary(trial) + "\n\n" + "\n".join(_free_trial_entry_lines(trial, addon)) + "\n\n" + _PLAN_FOLLOWUP_QUESTION
         return respond(
             body,
             [trial],
             actions=[("START_FREE", "primary"), ("PRICING", "secondary")],
+            plan_cards=_plan_cards_for([trial]),
         )
 
     def annual_response() -> AssistantMessageResponse:
@@ -1754,7 +2177,7 @@ def _plans_overview(
             "and taxes are additional and confirmed at checkout."
         )
         paragraphs.append(_PLAN_FOLLOWUP_QUESTION)
-        return respond("\n\n".join(paragraphs), all_snaps)
+        return respond("\n\n".join(paragraphs), all_snaps, plan_cards=_plan_cards_for(all_snaps))
 
     def users_response() -> AssistantMessageResponse:
         lines = ["Here are the user limits (team seats) listed for each plan:"]
@@ -1775,7 +2198,7 @@ def _plans_overview(
         )
         lines.append("")
         lines.append(_PLAN_FOLLOWUP_QUESTION)
-        return respond("\n".join(lines), all_snaps)
+        return respond("\n".join(lines), all_snaps, plan_cards=_plan_cards_for(all_snaps))
 
     def comparison_response() -> AssistantMessageResponse:
         unknown_terms = _unknown_plan_terms(lowered, all_snaps)
@@ -1816,23 +2239,16 @@ def _plans_overview(
             first, second = selected[0], selected[1]
             if not prefixes:
                 prefixes.append(
-                    f"Here is how {first['plan'].name} and {second['plan'].name} compare "
-                    "from the current plan catalog:"
+                    f"Here is how {first['plan'].name} and {second['plan'].name} compare from the current plan catalog:"
                 )
-            details = [
-                _plan_entry_text(snap, addon, index=index)
-                for index, snap in enumerate([first, second], start=1)
-            ]
             body = (
                 "\n\n".join(prefixes)
-                + "\n\n"
-                + "\n\n".join(details)
                 + f"\n\nKey differences ({first['plan'].name} vs {second['plan'].name}):\n"
                 + "\n".join(_comparison_deltas(first, second))
                 + "\n\n"
                 + _PLAN_FOLLOWUP_QUESTION
             )
-            return respond(body, [first, second])
+            return respond(body, [first, second], plan_cards=_plan_cards_for([first, second]))
         if len(selected) == 1:
             return detail_response(selected[0])
         body = (
@@ -1841,7 +2257,7 @@ def _plans_overview(
             + "\n\nTell me two plan names if you want a side-by-side comparison. "
             + _PLAN_FOLLOWUP_QUESTION
         )
-        return respond(body, paid)
+        return respond(body, paid, plan_cards=_plan_cards_for(all_snaps))
 
     def recommendation_response() -> AssistantMessageResponse:
         target, details = _recommend_snapshot(paid, lowered)
@@ -1851,17 +2267,9 @@ def _plans_overview(
                 "How many users/team seats and local numbers do you need, and what "
                 "monthly voice, video or AI Receptionist volume do you expect?",
                 "",
-                "Quick guide from the current catalog:",
+                "All currently listed plans are shown below so you can compare them."
             ]
-            for snap in paid:
-                plan = snap["plan"]
-                guide_lines.append(
-                    f"- {plan.name} ({_plan_monthly_display(snap)}): up to "
-                    f"{plan.max_team_seats:,} team seats and {plan.max_numbers:,} local "
-                    f"numbers; {_PLAN_BEST_FOR.get(plan.plan_code, 'confirm with sales.')}"
-                )
-            guide_lines.extend(["", _PLAN_FOLLOWUP_QUESTION])
-            return respond("\n".join(guide_lines), paid)
+            return respond("\n".join(guide_lines), paid, plan_cards=_plan_cards_for(all_snaps))
         reason = _recommendation_reason(target, details, paid)
         body = (
             f"Based on your needs, I recommend {target['plan'].name}.\n\n"
@@ -1873,16 +2281,17 @@ def _plans_overview(
             actions = [("CONTACT_SALES", "primary"), ("PRICING", "secondary")]
         else:
             actions = [("START_FREE", "primary"), ("PRICING", "secondary")]
-        return respond(body, [target], actions=actions)
+        return respond(body, [target], actions=actions, plan_cards=_plan_cards_for(all_snaps, recommend_code=target["plan"].plan_code))
 
     if not paid:
         return respond(
             overview_body(),
             [],
             actions=[("PRICING", "primary"), ("CONTACT_SALES", "secondary")],
+            plan_cards=[],
         )
     if not lowered:
-        return respond(overview_body(), all_snaps)
+        return respond(overview_body(), all_snaps, plan_cards=_plan_cards_for(all_snaps))
     if _asks_comparison(lowered):
         return comparison_response()
     if _asks_free_trial(lowered):
@@ -1901,7 +2310,7 @@ def _plans_overview(
         return comparison_response()
     if _asks_users(lowered):
         return users_response()
-    return respond(overview_body(), all_snaps)
+    return respond(overview_body(), all_snaps, plan_cards=_plan_cards_for(all_snaps))
 
 
 def _activation_guide(db: Session, session: AssistantSession) -> AssistantMessageResponse:

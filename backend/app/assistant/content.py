@@ -26,7 +26,7 @@ directory when this file was written.
 
 # Content version = the wireframe set this content was authored against.
 # Surfaced to clients in every bootstrap (WF-01 "content_version").
-CONTENT_VERSION = "wf-2026-12-24.1"
+CONTENT_VERSION = "wf-2026-12-28.1"
 
 # WF-12: en-US is the only reviewed, approved locale. Everything else
 # fails closed to en-US in the service layer (never machine-translated).
@@ -50,7 +50,16 @@ GREETING_RESPONSE_TEXT = (
 GENERAL_FAQ = [
     {
         "key": "about",
-        "patterns": [r"\b(what is|tell me about|about)\s+zoiko(\s+local)?\b", r"\bwho are you\b"],
+        "patterns": [
+            r"\b(what(?:'s| is)|what does|tell me about|about|explain|describe)\s+zoiko\s*local\b",
+            r"\bwhat does zoiko\s*local do\b",
+            r"\bzoiko\s*local\s+(?:is|does|means?)\b",
+            r"\bhow (?:does|do)\s+zoiko\s*local\s+(?:work|help|support)\b",
+            r"\bwhat (?:services|features|products?)\s+(?:does\s+)?zoiko\s*local\s+(?:offer|provide|have)\b",
+            r"\b(?:services|features|products?)\s+(?:of|from|by)\s+zoiko\s*local\b",
+            r"\bwhy\s+(?:use|choose)\s+zoiko\s*local\b",
+            r"\bwho are you\b",
+        ],
         "text": (
             "Zoiko Local provides local business numbers, cloud calling with call flows and "
             "voicemail, an AI Receptionist, video meetings, number porting, and guided setup. "
@@ -69,6 +78,28 @@ GENERAL_FAQ = [
             {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
             {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
             {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+        ],
+    },
+    {
+        "key": "identity",
+        "patterns": [
+            r"\b(are|is) (you|this|it) (a |an )?(real )?(human|person|bot|robot|ai|automated|automation)\b",
+            r"\bare you an? (ai|bot|assistant|human|person)\b",
+            r"\bis this (a |an )?(bot|ai|automated|real person)\b",
+            r"\bam i (talking|speaking) to (a |an )?(bot|ai|human|person|real person)\b",
+        ],
+        "text": (
+            "I'm an automated Zoiko Local assistant, not a live agent. I use approved Zoiko "
+            "Local sources and cannot place calls, change your account, take payments, or "
+            "confirm live number availability. If you need a person, use Talk to a person "
+            "and I can point you to Sales or Support."
+        ),
+        "source_slugs": ["contact-support-page"],
+        "actions": [("CONTACT_SUPPORT", "primary"), ("CONTACT_SALES", "secondary")],
+        "suggestions": [
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            {"label": "See plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
         ],
     },
     {
@@ -157,11 +188,16 @@ GENERAL_FAQ = [
             r"\b(can|could) you (buy|purchase|reserve|secure|order)\b.{0,25}\b(numbers?)\b",
             r"\breset my password\b",
             r"\b(change|update|modify|upgrade|downgrade) my plan\b",
+            r"\bcancel\b.{0,20}\b(plan|subscription|account|membership)\b",
+            r"\b(close|delete|deactivate)\b.{0,15}\bmy account\b",
+            r"\brefund\b",
         ],
         "text": (
             "I can't buy or reserve a number, reset a password, or change a plan. Use the "
             "secure Get a Local Number flow for numbers and the dashboard or Contact "
-            "Support for account and billing changes."
+            "Support for account and billing changes. I also can't cancel or delete an "
+            "account or issue refunds from chat - contact Support for cancellations, "
+            "refunds, and billing changes."
         ),
         "source_slugs": ["get-local-number-product-page", "pricing-product-page", "contact-support-page"],
         "actions": [("GET_LOCAL_NUMBER", "primary"), ("CONTACT_SUPPORT", "secondary")],
@@ -289,11 +325,13 @@ GENERAL_FAQ = [
     {
         "key": "calling_features",
         "patterns": [
-            r"\b(how does|what is|tell me about)\b.{0,20}\b(cloud\s+)?calling\b",
+            r"\b(how does|what is|tell me about)\b(?!.{0,30}\bemergency\b).{0,20}\b(cloud\s+)?calling\b",
             r"\b(can|could) i (make|receive)\b.{0,25}\bcalls?\b",
             r"\bbrowser(?:-based)? dashboard\b",
             r"\bcall flows?\b",
             r"\bvoicemail\b",
+            r"\b(do you have|is there|which)\b.{0,25}\b(mobile\s+)?app\b",
+            r"\b(iphone|ios|android|mobile)\s+app\b",
         ],
         "text": (
             "Zoiko Local cloud calling lets you make and receive calls on your local number from "
@@ -371,6 +409,9 @@ GENERAL_FAQ = [
             r"\b(what|how) (data|information) (do you|is) (collect|store|keep|handle)\b",
             r"\bwhat data (does|will) (this|the) assistant (keep|store|collect|retain)\b",
             r"\bwhat (does|do) you (keep|store|collect)\b",
+            r"\b(is|are) my (data|information|details) (safe|secure|private)\b",
+            r"\b(do|does) you (collect|sell|share|store) my (data|information|details)\b",
+            r"\bhow (do|does) you (use|handle|protect) my (data|information)\b",
         ],
         "text": (
             "Your chat stays in the browser for the session, and you can clear the chat view or "
