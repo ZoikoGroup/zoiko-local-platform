@@ -555,7 +555,8 @@ def _ollama_general_answer(text: str) -> str | None:
     """Optional local general-knowledge fallback. Returns None whenever the
     feature is off, the text touches Zoiko/account/commerce topics, or the
     local model is unreachable or declines with CANNOT_VERIFY."""
-    if not settings.public_assistant_general_llm_enabled:
+    enabled = getattr(settings, "public_assistant_general_llm_enabled", False)
+    if not enabled:
         return None
     value = (text or "").strip()
     if not value or _GENERAL_LLM_BLOCKLIST.search(value):
@@ -564,10 +565,13 @@ def _ollama_general_answer(text: str) -> str | None:
     if not tokens or not any(t in _COMMON_EN_TOKENS for t in tokens):
         return None
     try:
+        base_url = getattr(settings, "public_assistant_ollama_url", "http://127.0.0.1:11434")
+        model = getattr(settings, "public_assistant_ollama_model", "qwen2.5:1.5b")
+        timeout = float(getattr(settings, "public_assistant_ollama_timeout_seconds", 12.0))
         response = httpx.post(
-            f"{settings.public_assistant_ollama_url.rstrip('/')}/api/chat",
+            f"{base_url.rstrip('/')}/api/chat",
             json={
-                "model": settings.public_assistant_ollama_model,
+                "model": model,
                 "stream": False,
                 "messages": [
                     {"role": "system", "content": _OLLAMA_SYSTEM_PROMPT},
@@ -575,7 +579,7 @@ def _ollama_general_answer(text: str) -> str | None:
                 ],
                 "options": {"temperature": 0.2, "num_predict": 160},
             },
-            timeout=settings.public_assistant_ollama_timeout_seconds,
+            timeout=timeout,
         )
         response.raise_for_status()
         data = response.json()
