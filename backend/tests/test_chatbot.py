@@ -434,6 +434,71 @@ def test_number_discovery_reports_the_real_market_status(client, db_session):
     assert "launching or restricted" not in body["text"]
 
 
+def test_number_discovery_without_public_markets_answers_instead_of_looping(client, db_session):
+    _seed_assistant_content(db_session)
+    db_session.query(SupportedCountry).update(
+        {"market_status": MarketActivationStatus.LAUNCHING}, synchronize_session=False
+    )
+    db_session.commit()
+    session = _start_session(client, db_session)
+
+    body = _send(client, session, {"intent_id": "NUMBER_DISCOVERY"}).json()
+
+    assert body["response_type"] == "answer"
+    assert "no public local-number markets open" in body["text"]
+    assert "Which country do you need" not in body["text"]
+    assert "GLOBAL_COVERAGE" in {a["destination_key"] for a in body["actions"]}
+    assert all(s["kind"] != "country" for s in body["suggestions"])
+
+
+def test_number_discovery_accepts_typed_country_and_customer_type(client, db_session):
+    _seed_assistant_content(db_session)
+    _create_test_countries(db_session)
+    session = _start_session(client, db_session)
+
+    _send(client, session, {"intent_id": "NUMBER_DISCOVERY"})
+    step2 = _send(client, session, {"text": "Testland One"}).json()
+    assert step2["intent_id"] == "NUMBER_DISCOVERY"
+    assert step2["flow_step"] == "customer_type"
+    assert "Got it - Testland One" in step2["text"]
+
+    # "business" is also a PLANS_OVERVIEW keyword, but in the middle of
+    # the discovery flow it is the answer to the customer-type prompt.
+    step3 = _send(client, session, {"text": "business"}).json()
+    assert step3["intent_id"] == "NUMBER_DISCOVERY"
+    assert step3["flow_step"] == "summary"
+    assert "Testland One" in step3["text"]
+    assert "can't confirm live number availability" in step3["text"]
+    row = db_session.query(AssistantSession).filter(AssistantSession.id == session["session_id"]).one()
+    assert row.flow_context == {"country": "T1", "customer_type": "business"}
+
+    # A country named inside a discovery question is also picked up.
+    other = _start_session(client, db_session)
+    body = _send(client, other, {"text": "I need a local number in Testland Three"}).json()
+    assert body["intent_id"] == "NUMBER_DISCOVERY"
+    assert body["flow_step"] == "customer_type"
+    assert "Testland Three" in body["text"]
+
+    # A launching-only country can still be explored honestly once typed.
+    third = _start_session(client, db_session)
+    _send(client, third, {"text": "Testland Two"})
+    summary = _send(client, third, {"text": "personal use"}).json()
+    assert summary["flow_step"] == "summary"
+    assert "current status: launching" in summary["text"]
+
+
+def test_number_discovery_does_not_mistake_pronoun_us_for_the_country(client, db_session):
+    _seed_assistant_content(db_session)
+    _create_test_countries(db_session)
+    session = _start_session(client, db_session)
+
+    body = _send(client, session, {"text": "Can you get a local number for us?"}).json()
+
+    assert body["intent_id"] == "NUMBER_DISCOVERY"
+    assert body["flow_step"] == "country"
+    assert "Which country do you need" in body["text"]
+
+
 # ---------------------------------------------------------------------------
 # WF-06 plans
 # ---------------------------------------------------------------------------
@@ -483,7 +548,7 @@ def test_plans_overview_reads_only_the_approved_catalog(client, db_session):
     # Totals are always deferred to checkout, never quoted here (WF-06).
     assert "checkout" in body["text"].lower()
     assert all(c["source_slugs"] == ["pricing-product-page"] for c in body["claims"] if "Chatbot Test Plan" in c["text"])
-    assert 2 <= len(body["suggestions"]) <= 3
+    assert 2 <= len(body["suggestions"]) <= 6
     for suggestion in body["suggestions"]:
         assert set(suggestion) == {"label", "value", "kind"}
         assert suggestion["kind"] in {"intent", "country", "customer_type"}
@@ -690,9 +755,11 @@ def test_every_general_faq_entry_has_a_followup_suggestion():
             continue
         assert len(entry["suggestions"]) >= 2, entry["key"]
         for suggestion in entry["suggestions"]:
-            assert suggestion["kind"] in ("intent", "country", "customer_type"), entry["key"]
+            assert suggestion["kind"] in ("intent", "country", "customer_type", "text"), entry["key"]
             if suggestion["kind"] == "intent":
                 assert suggestion["value"] in intent_ids, (entry["key"], suggestion)
+            if suggestion["kind"] == "text":
+                assert suggestion["value"].strip(), (entry["key"], suggestion)
 
 
 def test_every_non_terminal_build_response_has_suggestions():
@@ -814,9 +881,15 @@ def test_general_questions_always_get_supported_or_honest_responses(client, db_s
 
     unknown = _send(client, session, {"text": "What is the orbital shipping policy for lunar customers?"}).json()
     assert unknown["text"].strip()
-    assert unknown["response_type"] == "unknown"
-    assert "can't verify" in unknown["text"].lower()
-    assert "never a guess" not in unknown["text"].lower()
+    # General (non-Zoiko) questions may be answered by Groq when configured,
+    # or return an honest fallback when unavailable.
+    if unknown["response_type"] == "answer":
+        assert unknown["verifiability_status"] == "none"
+        assert "general answer" in unknown["text"].lower()
+    else:
+        assert unknown["response_type"] == "unknown"
+        assert ("can't verify" in unknown["text"].lower()) or ("trouble answering" in unknown["text"].lower())
+        assert "never a guess" not in unknown["text"].lower()
     assert unknown["suggestions"]
     assert unknown["actions"]
 
@@ -835,3 +908,75 @@ def test_knowledge_rows_falls_back_to_in_code_seeds(client, db_session):
     slugs = {slug for claim in body["claims"] for slug in claim["source_slugs"]}
     assert {"ai-receptionist-product-page", "ai-receptionist-setup-help"} <= slugs
     assert body["sources"]
+
+
+def test_general_questions_naming_a_country_are_not_hijacked_into_discovery(client, db_session, monkeypatch):
+    _seed_assistant_content(db_session)
+    _create_test_countries(db_session)
+    monkeypatch.setattr(settings, "public_assistant_general_llm_enabled", False)
+    session = _start_session(client, db_session)
+
+    for question in ("What is the capital of France?", "Who is the prime minister of India?"):
+        body = _send(client, session, {"text": question}).json()
+        assert body["intent_id"] != "NUMBER_DISCOVERY", question
+        assert "Got it -" not in body["text"], question
+        assert body["flow_step"] != "customer_type", question
+        assert body["response_type"] == "unknown", (question, body)
+
+
+def test_expanded_zoiko_faqs_answer_instead_of_unknown(client, db_session):
+    _seed_assistant_content(db_session)
+    session = _start_session(client, db_session)
+    expected = {
+        "What does Zoiko Local do?": "local business numbers",
+        "Are you an AI?": "automated Zoiko Local assistant",
+        "What is emergency calling?": "not a replacement for emergency calling",
+        "Do you have an app?": "Zoiko Local app",
+        "Is my data safe?": "Privacy Policy",
+        "Do you collect my data?": "Privacy Policy",
+        "How do I cancel my subscription?": "can't cancel or delete an account",
+        "I need a refund": "refunds",
+    }
+    for question, phrase in expected.items():
+        body = _send(client, session, {"text": question}).json()
+        assert body["response_type"] == "answer", (question, body)
+        assert phrase.lower() in body["text"].lower(), (question, body["text"])
+
+
+def test_polite_small_talk_gets_a_conversational_answer(client, db_session):
+    _seed_assistant_content(db_session)
+    session = _start_session(client, db_session)
+    expected = {
+        "thanks": "You're welcome",
+        "thank you": "You're welcome",
+        "goodbye": "Goodbye",
+        "how are you?": "automated assistant",
+        "ok": "Got it",
+    }
+    for question, phrase in expected.items():
+        body = _send(client, session, {"text": question}).json()
+        assert body["response_type"] == "answer", (question, body)
+        assert phrase.lower() in body["text"].lower(), (question, body["text"])
+
+
+def test_general_llm_fallback_is_off_by_default_and_labelled_when_enabled(client, db_session, monkeypatch):
+    _seed_assistant_content(db_session)
+    session = _start_session(client, db_session)
+    monkeypatch.setattr(settings, "public_assistant_general_llm_enabled", False)
+
+    off = _send(client, session, {"text": "What is the capital of France?"}).json()
+    assert off["response_type"] == "unknown"
+
+    monkeypatch.setattr(settings, "public_assistant_general_llm_enabled", True)
+    real_ollama = service._ollama_general_answer
+    # Zoiko Local / account / commerce topics never reach the free-form helper.
+    assert real_ollama("What plans do you offer?") is None
+    assert real_ollama("How much is a local number?") is None
+
+    monkeypatch.setattr(service, "_ollama_general_answer", lambda text: "Paris.")
+    on = _send(client, session, {"text": "What is the capital of France?"}).json()
+    assert on["response_type"] == "answer"
+    assert "General answer" in on["text"]
+    assert "not from Zoiko Local's approved sources" in on["text"]
+    assert on["claims"] == []
+    assert on["sources"] == []

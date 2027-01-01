@@ -1,4 +1,4 @@
-CONTENT_VERSION = "pa-phase1-2026-11-19"
+CONTENT_VERSION = "pa-phase1-2026-12-28"
 
 ASSISTANT_NAME = "Zoiko Local Assistant"
 AI_DISCLOSURE = "I'm an automated Zoiko Local assistant. Read-only."
@@ -50,10 +50,30 @@ GENERAL_FAQ = [
         "patterns": [r"\bhow do i (get|buy|purchase|acquire|find)\b.{0,30}\b(number|numbers)\b", r"\bwhere (do|can) i (get|buy|manage) (a\s+)?(local\s+)?numbers?\b"],
         "answer": (
             "Use the Numbers area to search, acquire, review, and assign local numbers. I can "
-            "open it for you; availability and purchase are confirmed in the secure flow."
+            "open it for you; availability and purchase are confirmed in the secure flow, and "
+            "countries listed as Launching are not publicly open yet."
         ),
         "evidence": ["numbering.countries", "media.numbers"],
         "actions": ["DASHBOARD_NUMBERS"],
+    },
+    {
+        "key": "plans_pricing",
+        "patterns": [
+            r"\bplans?\s+(?:and|&)\s+pricing\b",
+            r"\bpricing\b",
+            r"\bplan\s+prices?\b",
+            r"\bhow much\b.{0,40}\b(?:plans?|subscriptions?|cost|pricing)\b",
+            r"\b(?:which|what) plans?\b",
+            r"\bplans?\s+(?:available|offered|do you offer)\b",
+        ],
+        "answer": (
+            "Published plan names, limits, and listed prices come from the Zoiko Local plan "
+            "catalog on the Pricing page; your current plan, entitlements, and billing history "
+            "are in Billing. I can open the Pricing page or Billing for you, and final prices "
+            "are confirmed at checkout."
+        ),
+        "evidence": ["billing.entitlements"],
+        "actions": ["PRICING", "DASHBOARD_BILLING"],
     },
     {
         "key": "porting_location",
@@ -235,6 +255,7 @@ MODULES = {
 }
 
 DESTINATIONS = {
+    "PRICING": {"label": "See plans & pricing", "href": "/pricing"},
     "DASHBOARD_HOME": {"label": "Open dashboard", "href": "/dashboard"},
     "DASHBOARD_CALLS": {"label": "Open calls", "href": "/dashboard/calls"},
     "DASHBOARD_CALL_FLOWS": {"label": "Open call flows", "href": "/dashboard/call-flows"},

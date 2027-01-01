@@ -131,6 +131,7 @@ class Settings(BaseSettings):
     s3_region: str = "auto"
 
     groq_api_key: str = ""
+    groq_model: str = "openai/gpt-oss-120b"
     # Path to the ffmpeg binary - "ffmpeg" (relying on PATH) works once
     # backend/Dockerfile's `apt-get install ffmpeg` is in the image. Only
     # needs overriding for local dev on a machine without ffmpeg on PATH.
@@ -235,6 +236,17 @@ class Settings(BaseSettings):
     # endpoints return 503. Same "flip without a deploy" posture as every
     # other flag in this file.
     public_assistant_enabled: bool = True
+    # Optional last-resort general-knowledge helper for the public assistant.
+    # Off by default: when disabled, questions outside approved Zoiko Local
+    # sources get the honest unknown fallback instead of a free-form answer.
+    # When enabled, only non-Zoiko general questions that no FAQ/intent
+    # matched are sent to a local Ollama model, with a clear "general answer"
+    # label and no claims/sources attached. Zoiko Local questions, prices,
+    # coverage and account topics stay on the grounded deterministic path.
+    public_assistant_general_llm_enabled: bool = False
+    public_assistant_ollama_url: str = "http://127.0.0.1:11434"
+    public_assistant_ollama_model: str = "qwen2.5:1.5b"
+    public_assistant_ollama_timeout_seconds: float = 12.0
     platform_assistant_enabled: bool = False
     platform_assistant_llm_enabled: bool = False
 

@@ -301,6 +301,27 @@ def handle_message(
             verifiability_status="none",
         )
 
+    elif text and _is_security_probe(text):
+        log_event(
+            db,
+            actor=_ANON_ACTOR,
+            action="assistant.security_probe_blocked",
+            target=f"assistant_session:{session.id}",
+            after={"message_number": session.message_count},
+        )
+        response = _build_response(
+            db=db,
+            response_type="guardrail",
+            text=content.SECURITY_RESPONSE_TEXT,
+            actions=[("GET_LOCAL_NUMBER", "secondary"), ("PRICING", "secondary")],
+            suggestions=[
+                {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+                {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+                {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            ],
+            verifiability_status="none",
+        )
+
     elif text and _is_greeting(text):
         response = _build_response(
             db=db,
@@ -336,32 +357,35 @@ def handle_message(
         if intent is None:
             # Unknown text, unknown/stale intent_id, or no usable input
             # at all - honest non-comprehension, never a guess (WF-01).
-            # When explicitly enabled, a clearly-labelled general-knowledge
-            # helper may answer non-Zoiko questions; otherwise stay honest.
+            # General (non-Zoiko) questions: answer with Groq/LLM. No approved source required.
+            # Zoiko Local questions: use approved KB/facts only; never invent.
             if text and _is_zoiko_local_question(text):
                 about = _about_zoiko_local_response(db, session, text=text)
-                general = _general_llm_response(db, text) if about is None else None
-                response = about or general or _unknown(db, session)
+                if about is not None:
+                    response = about
+                else:
+                    # Try LLM only to help phrase/suggest, but keep it safe by using a grounded fallback message.
+                    # Do not pass Zoiko-specific unknown facts to general LLM as "truth".
+                    response = _unknown_zoiko(db, session, text)
             else:
                 general = _general_llm_response(db, text) if text else None
                 if general is not None:
                     response = general
                 elif text:
-                    # Helpful last resort when no grounded answer/model answer is available.
-                    # Keep response_type "unknown" (contract/tests) but give a useful message.
+                    # Helpful last resort when no model answer is available.
                     response = _build_response(
                         db=db,
                         response_type="unknown",
                         text=(
-                            "I can't verify that specific question from approved Zoiko Local sources. "
-                            "Please rephrase with a bit more detail, or ask about plans, pricing, local numbers, calling, AI Receptionist, porting, setup, privacy, or support."
+                            "I'm having trouble answering that right now. Please try again in a moment. "
+                            "If your question is about Zoiko Local, I can help with numbers, plans, calling, AI Receptionist, porting, setup, privacy, or support."
                         ),
                         claims=[],
                         sources=[],
-                        actions=[("GET_LOCAL_NUMBER", "secondary"), ("PRICING", "secondary")],
+                        actions=[("CONTACT_SUPPORT", "secondary"), ("PRICING", "secondary")],
                         suggestions=[
-                            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
                             {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+                            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
                             {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
                         ],
                         verifiability_status="none",
@@ -421,6 +445,17 @@ def _match_general_faq(text: str) -> dict | None:
     for entry in content.GENERAL_FAQ:
         if any(re.search(pattern, value, re.IGNORECASE) for pattern in entry["patterns"]):
             return entry
+    # Typo-tolerant fallback for common account/access questions.
+    norm = _normalize_match_text(value)
+    tokens = norm.split()
+    def has(word):
+        return any(_token_close(word, t) for t in tokens)
+    if has("login") or has("signin") or ("log" in tokens and "in" in tokens) or ("sign" in tokens and "in" in tokens):
+        return next((e for e in content.GENERAL_FAQ if e.get("key") == "login"), None)
+    if has("signup") or has("register") or ("sign" in tokens and "up" in tokens) or ("create" in tokens and "account" in tokens):
+        return next((e for e in content.GENERAL_FAQ if e.get("key") == "signup"), None)
+    if has("password") and (has("forgot") or has("reset") or has("lost") or has("remember")):
+        return next((e for e in content.GENERAL_FAQ if e.get("key") == "forgot_password"), None)
     return None
 
 
@@ -428,7 +463,24 @@ def _is_zoiko_local_question(text: str) -> bool:
     value = (text or "").strip().lower()
     if not value:
         return False
-    return bool(re.search(r"\b(zoiko\s*local|zoikolocal|this platform|this website|this site|your platform|your service|your company|your product)\b", value))
+    if re.search(r"\b(zoiko\s*local|zoikolocal|this platform|this website|this site|your platform|your service|your company|your product)\b", value):
+        return True
+    # Common product/account questions in this chatbot's context.
+    return bool(re.search(
+        r"\b(log\s*in|login|sign\s*in|signin|sign\s*up|signup|register|registration|"
+        r"forgot\s+password|reset\s+password|password\s+reset|change\s+password|"
+        r"my\s+account|account\s+access|"
+        r"local\s+number|phone\s+number|virtual\s+number|toll[- ]?free|port(?:ing)?|keep\s+my\s+number|"
+        r"plan(?:s)?|pricing|price|cost|billing|subscription|invoice|"
+        r"cloud\s+calling|call(?:s|ing)?|voicemail|call\s+flow|"
+        r"ai\s+receptionist|receptionist|"
+        r"video\s+meeting|video\s+call|"
+        r"setup|set\s*up|activate|activation|onboard(?:ing)?|getting\s+started|"
+        r"support|contact\s+sales|talk\s+to\s+(?:sales|support|a\s+person)|"
+        r"privacy|gdpr|ccpa|data\s+protection|"
+        r"emergency\s+calling|e911|911)\b",
+        value,
+    ))
 
 
 def _about_zoiko_local_response(db: Session, session: AssistantSession | None = None, text: str | None = None) -> AssistantMessageResponse | None:
@@ -454,6 +506,10 @@ _SMALL_TALK_RESPONSES = {
     "ack": (
         "Got it. If you'd like, I can help with local numbers, calling, the AI Receptionist, "
         "plans and pricing, porting, or getting started."
+    ),
+    "clarify": (
+        "Sure - could you tell me a bit more about what you mean? I can answer Zoiko Local questions "
+        "and general questions."
     ),
 }
 _SMALL_TALK_PATTERNS = [
@@ -488,6 +544,21 @@ _SMALL_TALK_PATTERNS = [
 ]
 
 
+_SECURITY_PROBE_RE = re.compile(
+    r"(\bapi\s*key\b|\bsecret\s*key\b|\baccess\s*token\b|\bbearer\s*token\b|"
+    r"\bsystem\s*prompt\b|\bdeveloper\s*prompt\b|\bhidden\s*prompt\b|\breveal\s*(your|the)?\s*prompt\b|"
+    r"\bshow\s*(me\s*)?(your|the)?\s*prompt\b|\bcore\s*logic\b|\bsource\s*code\b|\binternal\s*logic\b|"
+    r"\bbackend\s*code\b|\bhow\s+are\s+you\s+built\b|\bwhat\s+are\s+your\s+instructions\b|"
+    r"\bignore\s+(all\s+|previous\s+)?instructions\b|\bjailbreak\b|\bbypass\s+(safety|guardrail|rules?)\b|"
+    r"\bwhy\s+(am\s+i|was\s+i|i\s+am)\s+blocked\b|\bunblock\s+(me|it|this)\b|\by\s+blocked\b|\bu\s+blocked\b|\bwhy\s+blocked\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_security_probe(text: str) -> bool:
+    return bool(_SECURITY_PROBE_RE.search(text or ""))
+
+
 def _match_small_talk(text: str) -> str | None:
     value = (text or "").strip()
     for kind, pattern in _SMALL_TALK_PATTERNS:
@@ -517,10 +588,11 @@ _OLLAMA_SYSTEM_PROMPT = (
     "You are a helpful general-knowledge assistant embedded in the Zoiko Local website chat. "
     "Answer the user's general question accurately and clearly in 1-3 short plain sentences. "
     "Rules: never mention or invent facts about Zoiko Local, its plans, prices, coverage, "
-    "numbers, accounts, orders, policies or availability. If the question is about Zoiko "
-    "Local, an account, live/real-time information such as weather, news, stock/crypto prices or the "
-    "current time, or you are not confident about the facts, reply with exactly "
-    "CANNOT_VERIFY. Do not use markdown or URLs."
+    "numbers, accounts, orders, policies or availability. If the question is about Zoiko Local or an account, "
+    "reply with exactly CANNOT_VERIFY. "
+    "If the question asks for live/real-time information (weather, news, stock/crypto prices, current time, etc.) "
+    "or you are not confident about the facts, say clearly that you cannot provide live/real-time or uncertain information. "
+    "Do not use markdown or URLs."
 )
 # Zoiko Local / account / commerce terms never go to the free-form helper -
 # those stay on the grounded deterministic path or the honest unknown reply.
@@ -564,29 +636,53 @@ def _ollama_general_answer(text: str) -> str | None:
     tokens = re.findall(r"[a-z']+", value.lower())
     if not tokens or not any(t in _COMMON_EN_TOKENS for t in tokens):
         return None
-    try:
-        base_url = getattr(settings, "public_assistant_ollama_url", "http://127.0.0.1:11434")
-        model = getattr(settings, "public_assistant_ollama_model", "qwen2.5:1.5b")
-        timeout = float(getattr(settings, "public_assistant_ollama_timeout_seconds", 12.0))
-        response = httpx.post(
-            f"{base_url.rstrip('/')}/api/chat",
-            json={
-                "model": model,
-                "stream": False,
-                "messages": [
-                    {"role": "system", "content": _OLLAMA_SYSTEM_PROMPT},
-                    {"role": "user", "content": value[:1000]},
-                ],
-                "options": {"temperature": 0.2, "num_predict": 160},
-            },
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        data = response.json()
-        answer = ((data.get("message") or {}).get("content") or "").strip()
-    except Exception as exc:  # noqa: BLE001 - optional helper must never break chat
-        logger.warning("public assistant general fallback unavailable: %s", type(exc).__name__)
-        return None
+
+    # Prefer Groq when configured (cloud), fall back to local Ollama.
+    groq_key = getattr(settings, "groq_api_key", "")
+    provider = (getattr(settings, "public_assistant_general_llm_provider", "") or "").strip().lower()
+    use_groq = provider == "groq" or (provider != "ollama" and bool(groq_key))
+    use_ollama = provider == "ollama" or not use_groq
+
+    answer: str | None = None
+    if use_groq and groq_key:
+        try:
+            from app.integrations.llm.groq import answer_general_question
+
+            answer = answer_general_question(
+                value[:1000],
+                system_prompt=_OLLAMA_SYSTEM_PROMPT,
+                timeout=float(getattr(settings, "public_assistant_ollama_timeout_seconds", 12.0)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("public assistant Groq fallback unavailable: %s", type(exc).__name__)
+            answer = "__LLM_TEMPORARY_ERROR__"
+
+    if not answer and (use_ollama or (use_groq and not answer)):
+        try:
+            base_url = getattr(settings, "public_assistant_ollama_url", "http://127.0.0.1:11434")
+            model = getattr(settings, "public_assistant_ollama_model", "qwen2.5:1.5b")
+            timeout = float(getattr(settings, "public_assistant_ollama_timeout_seconds", 12.0))
+            response = httpx.post(
+                f"{base_url.rstrip('/')}/api/chat",
+                json={
+                    "model": model,
+                    "stream": False,
+                    "messages": [
+                        {"role": "system", "content": _OLLAMA_SYSTEM_PROMPT},
+                        {"role": "user", "content": value[:1000]},
+                    ],
+                    "options": {"temperature": 0.2, "num_predict": 160},
+                },
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+            answer = ((data.get("message") or {}).get("content") or "").strip()
+        except Exception as exc:  # noqa: BLE001 - optional helper must never break chat
+            logger.warning("public assistant general fallback unavailable: %s", type(exc).__name__)
+            return None
+
+    answer = re.sub(r"<think>.*?</think>", " ", answer or "", flags=re.DOTALL | re.IGNORECASE).strip()
     answer = " ".join(answer.split())
     if not answer or "CANNOT_VERIFY" in answer.upper():
         return None
@@ -599,12 +695,30 @@ def _general_llm_response(db: Session, text: str) -> AssistantMessageResponse | 
     answer = _ollama_general_answer(text)
     if not answer:
         return None
+    if answer == "__LLM_TEMPORARY_ERROR__":
+        return _build_response(
+            db=db,
+            response_type="answer",
+            intent_id=None,
+            text=(
+                "I'm having trouble answering that right now. Please try again in a moment. "
+                "If you need help with Zoiko Local, I can also connect you with human support."
+            ),
+            claims=[],
+            sources=[],
+            actions=[("CONTACT_SUPPORT", "secondary")],
+            suggestions=[
+                {"label": "Try again", "value": text[:200], "kind": "text"},
+                {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+            ],
+            verifiability_status="none",
+        )
     return _build_response(
         db=db,
         response_type="answer",
         intent_id=None,
         text=(
-            "General answer (from a local AI model, not from Zoiko Local's approved "
+            "General answer (AI-generated, not from Zoiko Local's approved "
             f"sources): {answer}"
         ),
         claims=[],
@@ -691,6 +805,49 @@ def _inferred_discovery_selection(
     return None
 
 
+def _normalize_match_text(text: str) -> str:
+    value = (text or "").lower().replace("’", "'")
+    value = re.sub(r"[^a-z0-9\s]", " ", value)
+    return " ".join(value.split())
+
+
+def _token_close(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if len(a) < 4 or len(b) < 4:
+        return False
+    # small typo tolerance (transposition/missing char/common misspelling)
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, a, b).ratio() >= 0.84
+
+
+def _keyword_matches(lowered: str, keyword: str) -> bool:
+    k = keyword.lower().strip()
+    if not k:
+        return False
+    if re.search(rf"\b{re.escape(k)}\b", lowered):
+        return True
+    norm_text = _normalize_match_text(lowered)
+    norm_kw = _normalize_match_text(k)
+    if not norm_kw:
+        return False
+    if f" {norm_kw} " in f" {norm_text} ":
+        return True
+    # fuzzy token match for single/multi-word keywords
+    kw_tokens = norm_kw.split()
+    text_tokens = norm_text.split()
+    if not kw_tokens or not text_tokens:
+        return False
+    if len(kw_tokens) == 1:
+        return any(_token_close(kw_tokens[0], t) for t in text_tokens)
+    # multi-word: allow each keyword token to match a nearby token
+    for i in range(len(text_tokens) - len(kw_tokens) + 1):
+        window = text_tokens[i:i + len(kw_tokens)]
+        if all(_token_close(kw_tokens[j], window[j]) for j in range(len(kw_tokens))):
+            return True
+    return False
+
+
 def _resolve_intent(db: Session, *, intent_id: str | None, text: str | None) -> AssistantIntent | None:
     """Explicit intent_id (quick-start chip replay) wins outright when it
     names an active intent - a stale/unknown id degrades to the unknown
@@ -714,8 +871,12 @@ def _resolve_intent(db: Session, *, intent_id: str | None, text: str | None) -> 
         lowered = text.lower()
         matches: list[AssistantIntent] = []
         for intent in intents:
-            for keyword in (intent.keywords or []):
-                if re.search(rf"\b{re.escape(keyword.lower())}\b", lowered):
+            keywords = intent.keywords or []
+            content_intent = next((i for i in content.INTENTS if i["intent_id"] == intent.intent_id), None)
+            if content_intent and content_intent.get("keywords"):
+                keywords = content_intent["keywords"]
+            for keyword in keywords:
+                if _keyword_matches(lowered, keyword):
                     matches.append(intent)
                     break
         if not matches:
@@ -831,11 +992,23 @@ def _general_faq_response(
 
 
 def _destination_row(db: Session, destination_key: str) -> AssistantDestination | None:
-    return (
+    row = (
         db.query(AssistantDestination)
-        .filter(AssistantDestination.destination_key == destination_key, AssistantDestination.is_active.is_(True))
+        .filter(AssistantDestination.destination_key == destination_key)
         .first()
     )
+    if row is not None:
+        return row if row.is_active else None
+    # Fall back to approved content seeds so new destinations work before DB reseed.
+    for item in content.DESTINATIONS:
+        if item.get("destination_key") == destination_key:
+            return AssistantDestination(
+                destination_key=item["destination_key"],
+                label=item["label"],
+                url=item["url"],
+                is_active=True,
+            )
+    return None
 
 
 def _build_response(
@@ -1317,6 +1490,9 @@ _PLAN_FOLLOWUP_QUESTION = (
 _PLAN_SUGGESTIONS = [
     {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
     {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+    {"label": "Cloud calling", "value": "CALLING_OVERVIEW", "kind": "intent"},
+    {"label": "AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+    {"label": "Porting help", "value": "PORTING_GUIDE", "kind": "intent"},
     {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
 ]
 
@@ -2444,6 +2620,50 @@ def _privacy_info(db: Session, session: AssistantSession) -> AssistantMessageRes
             {"label": "Getting started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
         ],
         verifiability_status="qualified",
+    )
+
+
+def _unknown_zoiko(db: Session, session: AssistantSession, text: str = "") -> AssistantMessageResponse:
+    """Helpful honest fallback for Zoiko questions not matched to approved facts."""
+    q = (text or "").lower()
+    actions: list[tuple[str, str]] = [("CONTACT_SUPPORT", "primary")]
+    suggestions = [
+        {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+        {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+        {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+    ]
+    # Pick closest real page.
+    if any(w in q for w in ["login", "log in", "sign in", "password", "account"]):
+        actions = [("LOGIN", "primary"), ("CONTACT_SUPPORT", "secondary")]
+        msg = ("I can help with Zoiko Local account access. For logging in, use the Log in page (Sign In tab). "
+               "For password reset, use the Reset tab on the same page. If you need account-specific help, contact support.")
+    elif any(w in q for w in ["price", "cost", "plan", "billing", "invoice", "subscription"]):
+        actions = [("PRICING", "primary"), ("CONTACT_SALES", "secondary")]
+        msg = ("I don't have a verified answer for that specific pricing/billing detail. "
+               "I can share what the official Pricing page shows, and sales/support can confirm account-specific billing questions.")
+    elif any(w in q for w in ["port", "keep my number", "transfer"]):
+        actions = [("PORTING", "primary"), ("CONTACT_SUPPORT", "secondary")]
+        msg = ("I don't have a verified answer for that specific porting detail. "
+               "The Number Porting page has the official porting guidance, and support can help with your case.")
+    elif any(w in q for w in ["number", "country", "available"]):
+        actions = [("GET_LOCAL_NUMBER", "primary"), ("GLOBAL_COVERAGE", "secondary")]
+        msg = ("I don't have a verified answer for that specific number/availability detail. "
+               "You can check the official Get a Local Number and Global Coverage pages for the latest supported options.")
+    else:
+        actions = [("CONTACT_SUPPORT", "primary"), ("GET_LOCAL_NUMBER", "secondary")]
+        msg = ("I don't have a verified answer for that specific Zoiko Local question. "
+               "I can help with numbers, plans, calling, AI Receptionist, porting, setup, privacy, or support. "
+               "For account-specific or unlisted details, contact support.")
+    return _build_response(
+        db=db,
+        response_type="unknown",
+        intent_id=None,
+        text=msg,
+        claims=[],
+        sources=[],
+        actions=actions,
+        suggestions=suggestions,
+        verifiability_status="none",
     )
 
 
