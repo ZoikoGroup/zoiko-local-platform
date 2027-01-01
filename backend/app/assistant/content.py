@@ -49,6 +49,68 @@ GREETING_RESPONSE_TEXT = (
 )
 GENERAL_FAQ = [
     {
+        "key": "advantages",
+        "patterns": [
+            r"\b(main\s+)?(purpose|advantage|advantages|benefit|benefits|value)\b.{0,40}\bzoiko\s*local\b",
+            r"\bzoiko\s*local\b.{0,40}\b(main\s+)?(purpose|advantage|advantages|benefit|benefits|value)\b",
+            r"\bwhy\s+(?:use|choose|pick|go\s+with)\s+zoiko\s*local\b",
+            r"\bwhy\s+should\s+(?:i|we|a\s+business)\s+(?:use|choose|pick)\s+zoiko\s*local\b",
+        ],
+        "text": (
+            "Zoiko Local's main purpose is to give businesses a local phone presence and a simple way to manage communications. "
+            "Key advantages (from the official product pages): get a local business number customers recognize; make and receive calls with cloud calling, call flows, and voicemail; "
+            "use an AI Receptionist to answer and route calls when you're unavailable; hold video meetings in supported workspaces; and port an existing number when eligible. "
+            "Setup is guided online. For plan limits and pricing, see the Pricing page."
+        ),
+        "source_slugs": [
+            "global-coverage-page",
+            "get-local-number-product-page",
+            "cloud-calling-product-page",
+            "ai-receptionist-product-page",
+            "video-product-page",
+            "pricing-product-page",
+        ],
+        "actions": [("GET_LOCAL_NUMBER", "primary"), ("PRICING", "secondary")],
+        "suggestions": [
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "Porting help", "value": "PORTING_GUIDE", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
+    },
+    {
+        "key": "use_case",
+        "patterns": [
+            r"\b(what(?:'s| is)\s+the\s+use\s+of|use\s+of|what\s+can\s+i\s+do\s+with|how\s+can\s+i\s+use|how\s+do\s+i\s+use)\s+zoiko\s*local\b",
+            r"\bzoiko\s*local\b.{0,30}\b(used\s+for|use\s+for|useful\s+for)\b",
+            r"\bwhat\s+is\s+zoiko\s*local\s+used\s+for\b",
+        ],
+        "text": (
+            "Zoiko Local is used to manage business communications with a local number. "
+            "You can get a local business number, make and receive calls from the browser dashboard or Zoiko Local app, "
+            "set up call flows and voicemail, let the AI Receptionist answer and take messages, hold video meetings, and request number porting when available. "
+            "It's a practical option when you want customers to reach a local business number and your team to handle calls in one workspace."
+        ),
+        "source_slugs": [
+            "get-local-number-product-page",
+            "cloud-calling-product-page",
+            "ai-receptionist-product-page",
+            "video-product-page",
+            "porting-product-page",
+        ],
+        "actions": [("GET_LOCAL_NUMBER", "primary"), ("CLOUD_CALLING", "secondary")],
+        "suggestions": [
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+            {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
+            {"label": "Porting help", "value": "PORTING_GUIDE", "kind": "intent"},
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
+        ],
+    },
+    {
         "key": "about",
         "patterns": [
             r"\b(what(?:'s| is)|what does|tell me about|about|explain|describe)\s+zoiko\s*local\b",
@@ -57,11 +119,10 @@ GENERAL_FAQ = [
             r"\bhow (?:does|do)\s+zoiko\s*local\s+(?:work|help|support)\b",
             r"\bwhat (?:services|features|products?)\s+(?:does\s+)?zoiko\s*local\s+(?:offer|provide|have)\b",
             r"\b(?:services|features|products?)\s+(?:of|from|by)\s+zoiko\s*local\b",
-            r"\bwhy\s+(?:use|choose)\s+zoiko\s*local\b",
             r"\bwho are you\b",
         ],
         "text": (
-            "Zoiko Local provides local business numbers, cloud calling with call flows and "
+            "Zoiko Local is a business communications platform. It provides local business numbers, cloud calling with call flows and "
             "voicemail, an AI Receptionist, video meetings, number porting, and guided setup. "
             "I can explain these services and link you to the official pages; I cannot confirm "
             "live availability in chat."
@@ -78,6 +139,9 @@ GENERAL_FAQ = [
             {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
             {"label": "How calling works", "value": "CALLING_OVERVIEW", "kind": "intent"},
             {"label": "Explore the AI Receptionist", "value": "RECEPTIONIST_OVERVIEW", "kind": "intent"},
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Porting help", "value": "PORTING_GUIDE", "kind": "intent"},
+            {"label": "Get started", "value": "ACTIVATION_GUIDE", "kind": "intent"},
         ],
     },
     {
@@ -463,6 +527,78 @@ GENERAL_FAQ = [
             {"label": "See current plans", "value": "PLANS_OVERVIEW", "kind": "intent"},
         ],
     },
+    {
+        "key": "login",
+        "patterns": [
+            r"\b(how\s+(?:do|can|to)\s+(?:i|we)?\s*(?:log\s*in|login|sign\s*in|signin))\b",
+            r"\b(log\s*in|login|sign\s*in|signin)\s+(?:to|into|on)\b",
+            r"\b(where|how)\s+(?:do\s+i|can\s+i|to)?\s*(?:access|open)\s+(?:my\s+)?(?:account|dashboard)\b",
+            r"\b(can'?t|cannot|cant)\s+(?:log\s*in|login|sign\s*in|signin)\b",
+            r"\baccount\s+login\b",
+        ],
+        "text": (
+            "To log in to Zoiko Local:\n"
+            "1. Open the Log in page.\n"
+            "2. On the Sign In tab, enter your username and password.\n"
+            "3. Select Sign In to access your account.\n\n"
+            "If you don't have an account yet, use the Register tab on the same page. "
+            "If you forgot your password, use the Reset tab or the password reset option on that page. "
+            "For security, do not share your password or one-time codes in chat."
+        ),
+        "source_slugs": ["contact-support-page"],
+        "actions": [("LOGIN", "primary"), ("CONTACT_SUPPORT", "secondary")],
+        "suggestions": [
+            {"label": "I forgot my password", "value": "I forgot my password", "kind": "text"},
+            {"label": "How do I sign up?", "value": "How do I sign up?", "kind": "text"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
+    },
+    {
+        "key": "signup",
+        "patterns": [
+            r"\b(how\s+(?:do|can|to)\s+(?:i|we)?\s*(?:sign\s*up|signup|register|create\s+an?\s+account))\b",
+            r"\b(sign\s*up|signup|register|create\s+an?\s+account)\b",
+            r"\bnew\s+account\b",
+        ],
+        "text": (
+            "To sign up for Zoiko Local:\n"
+            "1. Open the Start Free / sign-up page (or the Log in page and choose Register).\n"
+            "2. Enter the requested account details.\n"
+            "3. Complete registration and follow the on-screen steps to get started.\n\n"
+            "After signing up, you can choose a local number, select a plan, and complete setup. "
+            "If you need help during signup, contact support."
+        ),
+        "source_slugs": ["get-local-number-product-page"],
+        "actions": [("SIGNUP", "primary"), ("LOGIN", "secondary")],
+        "suggestions": [
+            {"label": "How do I log in?", "value": "How do I log in?", "kind": "text"},
+            {"label": "Plans and pricing", "value": "PLANS_OVERVIEW", "kind": "intent"},
+            {"label": "Find a number", "value": "NUMBER_DISCOVERY", "kind": "intent"},
+        ],
+    },
+    {
+        "key": "forgot_password",
+        "patterns": [
+            r"\b(forgot|forget|lost)\s+(?:my\s+)?password\b",
+            r"\breset\s+(?:my\s+)?password\b",
+            r"\bpassword\s+reset\b",
+            r"\bcan'?t\s+remember\s+(?:my\s+)?password\b",
+        ],
+        "text": (
+            "To reset your Zoiko Local password:\n"
+            "1. Open the Log in page.\n"
+            "2. Select the Reset tab.\n"
+            "3. Enter the email/username requested and follow the on-screen reset instructions.\n\n"
+            "For security, never share your password or one-time codes in chat. "
+            "If you still can't access your account, contact support."
+        ),
+        "source_slugs": ["contact-support-page"],
+        "actions": [("LOGIN", "primary"), ("CONTACT_SUPPORT", "secondary")],
+        "suggestions": [
+            {"label": "How do I log in?", "value": "How do I log in?", "kind": "text"},
+            {"label": "Talk to a person", "value": "CONTACT_HANDOFF", "kind": "intent"},
+        ],
+    },
 ]
 SAFETY_NOTICE = (
     "Zoiko Local numbers are not a replacement for emergency calling. "
@@ -524,8 +660,8 @@ INTENTS = [
             "versus", "vs", "users", "team seats", "seats", "limits", "features",
             "recommend", "recommendation", "which plan", "best plan", "growth",
             "free trial", "free plan", "free access", "trial",
-            "starter", "starter plan", "business", "business plan", "pro", "pro plan",
-            "scale", "scale plan", "enterprise", "enterprise plan",
+            "starter", "starter plan", "business plan", "pro plan",
+            "scale plan", "enterprise plan", "enterprise", "enterprise plan",
         ],
         "sort_order": 40,
         "is_quick_start": True,
@@ -548,8 +684,9 @@ INTENTS = [
         "description": "Route to the sales or support team for anything human.",
         "keywords": [
             "human", "person", "agent", "support", "contact", "talk to someone",
-            "talk to a person", "sales", "representative", "real person", "help me",
-            "urgent", "complaint", "refund",
+            "talk to a person", "talk to sales", "contact sales", "sales team", "speak to sales",
+            "representative", "real person", "talk to support", "customer support",
+            "complaint", "refund",
         ],
         "sort_order": 60,
         "is_quick_start": True,
@@ -563,7 +700,10 @@ INTENTS = [
         # must not classify as a generic number question.
         "keywords": [
             "port", "porting", "port my number", "transfer my number", "keep my number",
-            "move my number", "switch my number", "existing number over", "lnp",
+            "keep my existing number", "keep existing number", "keep your number",
+            "move my number", "switch my number", "bring my number", "bring your number",
+            "existing number", "transfer number", "number transfer",
+            "move my existing number", "switch my existing number", "lnp",
         ],
         "sort_order": 5,
         "is_quick_start": False,
@@ -867,6 +1007,9 @@ DESTINATIONS = [
     {"destination_key": "CONTACT_SUPPORT", "label": "Contact Support", "url": "/contact-support"},
     {"destination_key": "PRIVACY_POLICY", "label": "Privacy Policy", "url": "/zoiko-local-privacy-policy"},
     {"destination_key": "GLOBAL_COVERAGE", "label": "Global Coverage", "url": "/global-coverage"},
+    {"destination_key": "LOGIN", "label": "Log in", "url": "/login"},
+    {"destination_key": "SIGNUP", "label": "Sign up", "url": "/start-free#start-form"},
+    {"destination_key": "FORGOT_PASSWORD", "label": "Reset password", "url": "/login"},
 ]
 
 # WF-13 static safety bundle - the urgent-path response copy. Deterministic
@@ -886,4 +1029,10 @@ SENSITIVE_RESPONSE_TEXT = (
     "one-time codes in chat - I don't need them to help, and I've discarded "
     "that message. Ask me about local numbers, calling, the AI Receptionist, "
     "plans, or getting started instead."
+)
+
+SECURITY_RESPONSE_TEXT = (
+    "I can’t share internal system details, API keys, prompts, or security-sensitive implementation information. "
+    "I’m here to help safely with Zoiko Local questions (plans, pricing, numbers, calling, AI Receptionist, porting, setup, support) "
+    "and general questions. Please ask your question in a normal way and I’ll answer it."
 )

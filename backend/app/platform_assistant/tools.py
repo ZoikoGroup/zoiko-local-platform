@@ -273,11 +273,67 @@ def _analytics(db: Session, user: User) -> ToolResult:
     return ToolResult(answer_type="answer", content_blocks=blocks, evidence=[_evidence("analytics.overview")], actions=[_action("DASHBOARD_REPORTS")])
 
 
+_PUBLIC_MARKET_STATUSES = {"open", "restricted"}
+
+
 def _acquisition(db: Session, user: User) -> ToolResult:
     countries = list_supported_countries(db)
-    names = [_scalar(_attr(country, "name", "country_name", "code")) for country in countries[:8]]
-    blocks = [_paragraph("Supported countries from the active registry:"), _bullets(names or ["No countries found."]), _paragraph("Availability is confirmed only in the secure acquisition flow.")]
-    return ToolResult(answer_type="answer", content_blocks=blocks, evidence=[_evidence("numbering.countries")], actions=[_action("DASHBOARD_NUMBERS")])
+
+    def _name(country: Any) -> str:
+        return _scalar(_attr(country, "name", "country_name", "code"))
+
+    def _status(country: Any) -> str:
+        return _scalar(_attr(country, "market_status") or "").lower()
+
+    public = [country for country in countries if _status(country) in _PUBLIC_MARKET_STATUSES]
+    launching = [country for country in countries if _status(country) == "launching"]
+
+    if public:
+        public_lines = [
+            f"{_name(country)}: {_status(country).replace('_', ' ').title()}"
+            for country in public
+        ]
+        blocks = [
+            _paragraph("Public local-number markets in the active registry:"),
+            _bullets(public_lines),
+        ]
+        if launching:
+            names = ", ".join(_name(country) for country in launching)
+            blocks.append(
+                _paragraph(
+                    f"Not public yet - countries listed as Launching: {names}."
+                )
+            )
+        blocks.append(
+            _paragraph(
+                "Availability is confirmed only in the secure acquisition flow; "
+                "the assistant cannot check live inventory."
+            )
+        )
+    elif launching:
+        launching_lines = [
+            f"{_name(country)}: Launching (not yet public)"
+            for country in launching
+        ]
+        blocks = [
+            _paragraph("Zoiko Local currently has no public local-number markets open."),
+            _bullets(launching_lines),
+            _paragraph(
+                "Countries listed as Launching are upcoming markets, not available for "
+                "purchase yet. Availability is confirmed only in the secure acquisition flow."
+            ),
+        ]
+    else:
+        blocks = [
+            _paragraph("No public local-number markets are listed in the active registry right now."),
+            _paragraph("Availability is confirmed only in the secure acquisition flow."),
+        ]
+    return ToolResult(
+        answer_type="answer",
+        content_blocks=blocks,
+        evidence=[_evidence("numbering.countries")],
+        actions=[_action("DASHBOARD_NUMBERS")],
+    )
 
 
 def _video(db: Session, user: User) -> ToolResult:

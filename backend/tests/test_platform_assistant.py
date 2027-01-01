@@ -62,6 +62,8 @@ def test_bootstrap_lists_all_twelve_modules_and_read_only_copy(client, monkeypat
     assert body["enabled"] is True
     assert body["ai_disclosure"] == "I'm an automated Zoiko Local assistant. Read-only."
     assert "Changes happen in the secure workspace" in body["read_only_notice"]
+    assert body["content_version"] == content.CONTENT_VERSION
+    assert body["content_version"] != "pa-phase1-2026-11-19"
     assert len(body["supported_modules"]) == 12
 
 
@@ -227,7 +229,63 @@ def test_platform_how_do_i_get_a_number_is_guidance_not_a_blocked_mutation(clien
     assert response.status_code == 200
     assert body["answer_type"] == "answer"
     assert "Numbers area" in body["content_blocks"][0]["text"]
+    assert "Launching" in body["content_blocks"][0]["text"]
     assert any(action["destination_key"] == "DASHBOARD_NUMBERS" for action in body["available_actions"])
+
+
+def test_platform_plans_and_pricing_faq_points_to_published_routes(client, monkeypatch):
+    body = _ask_platform_faq(client, monkeypatch, "pa-plans-faq", "What plans and pricing do you offer?")
+    assert body["answer_type"] == "answer"
+    assert "Pricing page" in body["content_blocks"][0]["text"]
+    action_keys = {action["destination_key"] for action in body["available_actions"]}
+    assert {"PRICING", "DASHBOARD_BILLING"} <= action_keys
+
+
+def test_platform_acquisition_answer_is_honest_when_only_launching_markets(monkeypatch):
+    from types import SimpleNamespace
+
+    launching = [
+        SimpleNamespace(name="United States", code="US", market_status="launching"),
+        SimpleNamespace(name="United Kingdom", code="GB", market_status="launching"),
+    ]
+    monkeypatch.setattr(tools, "list_supported_countries", lambda db: launching)
+
+    result = tools._acquisition(None, _DummyUser())
+    text = " ".join(
+        [block["text"] or "" for block in result.content_blocks]
+        + [item for block in result.content_blocks for item in block.get("items", [])]
+    )
+    assert "no public local-number markets open" in text
+    assert "United States: Launching (not yet public)" in text
+    assert "United Kingdom: Launching (not yet public)" in text
+    assert "Supported countries from the active registry" not in text
+    assert "available for purchase yet" in text
+
+
+def test_platform_acquisition_separates_public_and_launching_markets(monkeypatch):
+    from types import SimpleNamespace
+
+    countries = [
+        SimpleNamespace(name="United States", code="US", market_status="open"),
+        SimpleNamespace(name="Canada", code="CA", market_status="launching"),
+    ]
+    monkeypatch.setattr(tools, "list_supported_countries", lambda db: countries)
+
+    result = tools._acquisition(None, _DummyUser())
+    text = " ".join(
+        [block["text"] or "" for block in result.content_blocks]
+        + [item for block in result.content_blocks for item in block.get("items", [])]
+    )
+    assert "Public local-number markets in the active registry" in text
+    assert "United States: Open" in text
+    assert "Not public yet - countries listed as Launching: Canada." in text
+
+
+def test_platform_topic_matching_does_not_match_inside_other_words():
+    from app.platform_assistant import policies
+
+    assert policies.detect_topic("Please explain my reports") == "analytics"
+    assert policies.detect_topic("Explain my plan") == "billing"
 
 
 def _ask_platform_faq(client, monkeypatch, email: str, question: str) -> dict:

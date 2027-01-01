@@ -45,7 +45,10 @@ def classify_request(text: str) -> dict:
 def detect_topic(text: str) -> str | None:
     value = (text or "").lower()
     for topic, keywords in content.TOOL_TOPICS.items():
-        if any(keyword in value for keyword in keywords):
+        if any(
+            re.search(rf"(?<![a-z0-9]){re.escape(keyword.lower())}(?![a-z0-9])", value)
+            for keyword in keywords
+        ):
             return topic
     return None
 

@@ -1,9 +1,10 @@
-"""
+﻿"""
 Provider Gateway for Groq's LLM chat completions API (llm category). Only
 file allowed to call this vendor's API directly.
 """
 
 import json
+import time
 
 import httpx
 
@@ -19,21 +20,19 @@ def circuit_state() -> str:
 
 _CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 _MODELS_URL = "https://api.groq.com/openai/v1/models"
-# 2026-08-19: llama-3.1-8b-instant was retired from Groq's catalog entirely
-# (confirmed live: GET /v1/models no longer lists any general-purpose Meta
-# Llama chat model, only small llama-prompt-guard-2-* moderation models -
-# every real call through this module was silently 404ing as a result,
-# breaking voicemail/call summarization and AI receptionist qualification
-# in production, not just tests). qwen/qwen3.6-27b verified live against
-# both real system prompts below (json_object mode, correct field shapes,
-# and critically the qualification prompt's "always a full sentence, never
-# a fragment" requirement, which a couple of the other current models
-# tested did not reliably satisfy). openai/gpt-oss-20b (anilupdated's
-# independent fix for this same bug) also verified live to work correctly -
-# kept qwen here since it went through more thorough side-by-side testing
-# this session; either is a safe choice if this ever needs revisiting.
-_MODEL = "qwen/qwen3.6-27b"
-MODEL_VERSION = f"groq/{_MODEL}"
+_DEFAULT_MODEL = "openai/gpt-oss-120b"
+
+
+def _model() -> str:
+    return (getattr(settings, "groq_model", "") or _DEFAULT_MODEL).strip() or _DEFAULT_MODEL
+
+
+def _model_version() -> str:
+    return f"groq/{_model()}"
+
+
+# Backward-compat name used elsewhere for logging/telemetry.
+MODEL_VERSION = _model_version()
 
 
 def health_check() -> dict:
@@ -67,7 +66,7 @@ _QUALIFICATION_SYSTEM_PROMPT = (
     'Return ONLY a JSON object with these keys: "name" (string or null), "company" '
     '(string or null), "reason" (short string, a few words, summarizing why they '
     'called, or null), "summary" (a single, complete, natural-language sentence '
-    "narrating the call for a business owner reading a call log — e.g. \"Jordan Lee "
+    "narrating the call for a business owner reading a call log â€” e.g. \"Jordan Lee "
     "from Acme Corp called about a delayed shipment and asked for a callback today.\" "
     'Always a full sentence, never a fragment, or null if there is nothing to summarize), '
     '"urgency" (one of "low", "medium", "high"), "callback_preference" (string or '
@@ -79,7 +78,7 @@ _QUALIFICATION_SYSTEM_PROMPT = (
     'calling THIS business), "spam_reason" (a short phrase naming which pattern matched, '
     'or null if is_likely_spam is false). Never invent information not present in the '
     "transcript. Never make commitments, quote prices, or give legal/financial/medical "
-    "advice — you are only extracting structured data."
+    "advice â€” you are only extracting structured data."
 )
 
 
@@ -120,8 +119,8 @@ from app.integrations.llm import _secondary_stub as secondary  # noqa: E402
 
 
 def extract_conversation_summary(transcript: str) -> dict:
-    """Structured call/voicemail intelligence (Architecture doc §2.3 Phase 1
-    AI: "language detection... AI-generated action extraction"; Roadmap §2:
+    """Structured call/voicemail intelligence (Architecture doc Â§2.3 Phase 1
+    AI: "language detection... AI-generated action extraction"; Roadmap Â§2:
     "summary, language detection, suggested follow-up"). Returns a dict with
     summary/language/urgency/action_items/suggested_follow_up - same
     structured-JSON pattern as extract_receptionist_qualification, rather
@@ -136,7 +135,7 @@ def extract_conversation_summary(transcript: str) -> dict:
                     _CHAT_COMPLETIONS_URL,
                     headers={"Authorization": f"Bearer {settings.groq_api_key}"},
                     json={
-                        "model": _MODEL,
+                        "model": _model(),
                         "messages": [
                             {"role": "system", "content": _SUMMARY_SYSTEM_PROMPT},
                             {"role": "user", "content": transcript},
@@ -173,7 +172,7 @@ def extract_receptionist_qualification(transcript: str) -> dict:
                     _CHAT_COMPLETIONS_URL,
                     headers={"Authorization": f"Bearer {settings.groq_api_key}"},
                     json={
-                        "model": _MODEL,
+                        "model": _model(),
                         "messages": [
                             {"role": "system", "content": _QUALIFICATION_SYSTEM_PROMPT},
                             {"role": "user", "content": transcript},
@@ -197,3 +196,46 @@ def extract_receptionist_qualification(transcript: str) -> dict:
         (lambda: secondary.extract_receptionist_qualification(transcript)) if settings.llm_failover_enabled else None
     )
     return with_failover(_breaker, _primary, secondary_fn, LLMError, _is_provider_failure)
+
+
+def answer_general_question(question: str, *, system_prompt: str, timeout: float = 12.0) -> str:
+    """Plain-text general answer for the public assistant (no JSON mode)."""
+    if not settings.groq_api_key:
+        raise LLMError("Groq API key is not configured")
+
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            with trace_provider_call("groq_llm", "answer_general_question"):
+                response = httpx.post(
+                    _CHAT_COMPLETIONS_URL,
+                    headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+                    json={
+                        "model": _model(),
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": question[:1000]},
+                        ],
+                        "temperature": 0.2,
+                        "max_tokens": 220,
+                    },
+                    timeout=timeout,
+                )
+            if response.status_code == 429 or response.status_code >= 500:
+                last_err = LLMError(f"Groq general answer request failed: HTTP {response.status_code}")
+                if attempt < 2:
+                    time.sleep(0.6 * (2 ** attempt))
+                    continue
+                raise last_err
+            response.raise_for_status()
+            data = response.json()
+            return ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+        except (httpx.TimeoutException, httpx.NetworkError) as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(0.6 * (2 ** attempt))
+                continue
+            raise LLMError(f"Groq general answer request failed: {e}") from e
+        except httpx.HTTPError as e:
+            raise LLMError(f"Groq general answer request failed: {e}") from e
+    raise LLMError(f"Groq general answer request failed: {last_err}")
